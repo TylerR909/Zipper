@@ -6,7 +6,7 @@ local L = ns.L
 ns.Viz:Register({
 	id = "levels",
 	label = L["Levels"],
-	title = L["Each level"],
+	title = L["Kills & Quests (Level)"],
 	note = "",
 	display = "groups",
 	displays = { "groups" },
@@ -14,7 +14,7 @@ ns.Viz:Register({
 		local levels = summary.levels or {}
 		if #levels == 0 then
 			if (summary.unplacedKills or 0) > 0 then
-				return { empty = L["Older sessions stored a kill total without a place."] }
+				return { empty = L["Older sessions only recorded total kills, without location or level details."] }
 			end
 			return { empty = true }
 		end
@@ -26,7 +26,7 @@ ns.Viz:Register({
 		end
 		local footer = nil
 		if (summary.unplacedKills or 0) > 0 then
-			footer = string.format("%s  %s", ns.Viz:Comma(summary.unplacedKills), L["Older sessions stored a kill total without a place."])
+			footer = string.format("%s  %s", ns.Viz:Comma(summary.unplacedKills), L["Older sessions only recorded total kills, without location or level details."])
 		end
 		return { rows = rows, footer = footer }
 	end,

@@ -1349,7 +1349,7 @@ ns.Viz:RegisterDisplay("stacks", {
 })
 
 ns.Viz:RegisterDisplay("share", {
-	label = L["Share"],
+	label = L["Normalized"],
 	Draw = function(viz, model)
 		model = model or {}
 		local parts = model.parts

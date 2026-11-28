@@ -26,8 +26,8 @@ end
 ns.Viz:Register({
 	id = "travel",
 	label = L["Moved"],
-	title = L["How you moved"],
-	note = L["Time spent moving. Standing still is not counted."],
+	title = L["Travel Methods"],
+	note = L["Standing still is excluded."],
 	display = "meters",
 	displays = { "meters", "pie" },
 	Build = function(summary)

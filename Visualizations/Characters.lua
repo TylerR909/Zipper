@@ -5,7 +5,7 @@ ns.Viz:Register({
 	id = "characters",
 	label = L["Characters"],
 	title = L["Characters"],
-	note = L["Time played per character."],
+	note = "",
 	display = "meters",
 	displays = { "meters", "pie" },
 	Build = function(summary)

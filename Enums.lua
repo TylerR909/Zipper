@@ -122,7 +122,7 @@ DefineEvent(Kind.KILL, {
 DefineEvent(Kind.QUEST_ACCEPT, {
 	name = L["Quest accepted"],
 	color = { 1.00, 0.85, 0.20 },
-	config = { key = "questAccept", page = "moments", label = L["Quest pickup"], order = 2 },
+	config = { key = "questAccept", page = "moments", label = L["Quest pickups"], order = 2 },
 	keepsSession = true,
 	qualifiesCompany = true,
 	-- Quest pips stay darker than KindColor so dense clusters still read on the map.
@@ -137,7 +137,7 @@ DefineEvent(Kind.QUEST_ACCEPT, {
 DefineEvent(Kind.QUEST_TURNIN, {
 	name = L["Quest turned in"],
 	color = { 0.30, 1.00, 0.40 },
-	config = { key = "questTurnin", page = "moments", label = L["Quest turn-in"], order = 3 },
+	config = { key = "questTurnin", page = "moments", label = L["Quest turn-ins"], order = 3 },
 	keepsSession = true,
 	qualifiesCompany = true,
 	pip = {
@@ -184,7 +184,7 @@ DefineEvent(Kind.FLIGHT_START, {
 	color = { 0.20, 0.90, 0.90 },
 	shape = "pair",
 	pairEnd = Kind.FLIGHT_END,
-	config = { key = "flight", page = "road", label = L["Flights"], order = 3 },
+	config = { key = "flight", page = "road", label = L["Flight paths"], order = 3 },
 	keepsSession = true,
 	pip = false,
 })
@@ -241,7 +241,7 @@ DefineEvent(Kind.INSTANCE_ENTER, {
 	color = { 1.00, 0.40, 0.70 },
 	shape = "pair",
 	pairEnd = Kind.INSTANCE_LEAVE,
-	config = { key = "instance", page = "moments", label = L["Dungeons and raids"], order = 9 },
+	config = { key = "instance", page = "moments", label = L["Instances and bosses"], order = 9 },
 	keepsSession = true,
 	qualifiesCompany = true,
 	pip = false,
@@ -277,7 +277,7 @@ DefineEvent(Kind.LEVEL, {
 })
 
 DefineEvent(Kind.GROUP, {
-	name = L["Joined Party"],
+	name = L["Joined party"],
 	color = { 0.45, 0.75, 1.00 },
 	config = { key = "party", page = "moments", label = L["Party members"], order = 10 },
 	pip = { shape = "circle", size = 7, legend = { order = 8, size = 9 } },
@@ -303,13 +303,13 @@ DefineEvent(Kind.CAMP, {
 	name = L["Campfire"],
 	color = { 0.95, 0.45, 0.12 },
 	shape = "span",
-	config = { key = "rest", page = "road", label = L["Camps and sleeping bags"], order = 7 },
+	config = { key = "rest", page = "road", label = L["Campfires and sleeping bags"], order = 7 },
 	keepsSession = true,
 	pip = { shape = "circle", size = 7, legend = { order = 12, size = 9 } },
 	playhead = "busy",
 	blocksAFK = true,
 	blocksIdle = true,
-	pause = { key = "camp", label = L["Camped"], order = 3, still = true },
+	pause = { key = "camp", label = L["Camping"], order = 3, still = true },
 })
 
 DefineEvent(Kind.SLEEP, {
@@ -322,7 +322,7 @@ DefineEvent(Kind.SLEEP, {
 	playhead = "busy",
 	blocksAFK = true,
 	blocksIdle = true,
-	pause = { key = "sleep", label = L["Slept"], order = 4, still = true },
+	pause = { key = "sleep", label = L["Sleeping"], order = 4, still = true },
 })
 
 DefineEvent(Kind.EAT, {

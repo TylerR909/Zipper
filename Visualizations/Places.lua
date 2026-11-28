@@ -21,7 +21,7 @@ local function rows(summary)
 	end
 	if (summary.unplacedKills or 0) > 0 then
 		list[#list + 1] = {
-			label = L["Unplaced"],
+			label = L["Unknown"],
 			kills = summary.unplacedKills,
 			turnins = 0,
 			r = 0.62,
@@ -35,14 +35,14 @@ end
 ns.Viz:Register({
 	id = "places",
 	label = L["Places"],
-	title = L["Kills and turn-ins"],
+	title = L["Kills & Quests (Area)"],
 	note = "",
 	display = "groups",
 	displays = { "groups" },
 	Build = function(summary)
 		local footer = nil
 		if (summary.unplacedKills or 0) > 0 then
-			footer = L["Older sessions stored a kill total without a place."]
+			footer = L["Older sessions only recorded total kills, without location or level details."]
 		end
 		return { rows = rows(summary), footer = footer }
 	end,

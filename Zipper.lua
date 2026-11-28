@@ -20,27 +20,27 @@ boot:SetScript("OnEvent", function(_, event, arg1)
 		local migrated = ns.DB.pendingNotice
 		ns.DB.pendingNotice = nil
 		if ns.DB.privateLoadFailed then
-			ns:Print(L["This character's Non-Global journey did not load. Recording stays off until the per-character save is available."])
+			ns:Print(L["This character's per-character data did not load. Recording stays off until the per-character save is available."])
 		elseif migrated == "toPrivate" then
-			ns:Print(string.format(L["Moved %s to a Non-Global save."], ns.DB:JourneyLabel(ns.DB.record)))
+			ns:Print(string.format(L["Moved %s to a per-character save."], ns.DB:JourneyLabel(ns.DB.record)))
 		elseif migrated == "toGlobal" then
 			ns:Print(string.format(L["Moved %s back to the Global save."], ns.DB:JourneyLabel(ns.DB.record)))
 		elseif migrated == "purgePrivate" then
-			ns:Print(string.format(L["Finished deleting %s's Non-Global journey."], ns.DB:JourneyLabel(ns.DB.record)))
+			ns:Print(string.format(L["Finished deleting %s's local data."], ns.DB:JourneyLabel(ns.DB.record)))
 		end
 		if ns.DB.record and ns.Config:SkipQuiet() then
 			local skipped = ns.DB:DropQuietTail()
 			if skipped == 1 then
-				ns:Print(L["Skipped a quiet stop from the last login."])
+				ns:Print(L["Discarded 1 inactive session from your last login."])
 			elseif skipped > 1 then
-				ns:Print(string.format(L["Skipped %d quiet stops from previous logins."], skipped))
+				ns:Print(string.format(L["Discarded %d inactive sessions from previous logins."], skipped))
 			end
 		end
 		if ns.DB.record then
 			local _, continued = ns.DB:Open(ns.DB:Now(), false)
 			ns.GPS:Start(continued)
 			ns.Social:Start()
-			ns:Print(L["recording. /zipper opens the map replay."])
+			ns:Print(L["Recording started. /zipper opens the replay."])
 		end
 		ns.Config:StartReminder()
 		ns.Config:StartSizePoll()
@@ -87,11 +87,11 @@ SlashCmdList.ZIPPER = function(msg)
 		return
 	end
 	if head == "help" and tail == "" then
-		ns:Print(L["/zipper — open the map, the route, and the replay"])
-		ns:Print(L["/zipper config — reminder and what gets recorded"])
-		ns:Print(L["/zipper status — sessions and the current recap"])
-		ns:Print(L["/zipper ding — the level you just finished, or /zipper ding 28"])
-		ns:Print(L["/zipper search name — characters you have played with"])
+		ns:Print(L["/zipper — open the map replay"])
+		ns:Print(L["/zipper config — open settings"])
+		ns:Print(L["/zipper status — show session count and current recap"])
+		ns:Print(L["/zipper ding [level] — recap your last level-up, or a specific level (e.g. /zipper ding 28)"])
+		ns:Print(L["/zipper search <name> — search players you've grouped with"])
 		return
 	end
 	if (head == "config" or head == "options" or head == "settings") and tail == "" then
@@ -148,5 +148,5 @@ SlashCmdList.ZIPPER = function(msg)
 		end
 		return
 	end
-	ns:Print(L["unknown command. Try /zipper help"])
+	ns:Print(L["Unknown command. Try /zipper help."])
 end

@@ -9,8 +9,8 @@ local PART_OTHER = { key = "xpOther", text = "Other", r = 0.93, g = 0.78, b = 0.
 ns.Viz:Register({
 	id = "xp",
 	label = L["XP sources"],
-	title = L["XP by level"],
-	note = L["Share of XP from kills, dungeons, quests, and other sources."],
+	title = L["XP Sources"],
+	note = "",
 	display = "share",
 	displays = { "share", "stacks", "groups" },
 	Build = function(summary)

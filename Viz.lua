@@ -1764,7 +1764,7 @@ function ns.Viz:Empty(text)
 	font:SetWordWrap(true)
 	font:SetJustifyH("LEFT")
 	font:SetTextColor(0.62, 0.60, 0.54)
-	font:SetText(text or L["Nothing in this selection yet."])
+	font:SetText(text or L["No data for this selection."])
 	self:ContentHeight(36)
 end
 
@@ -2144,7 +2144,7 @@ function ns.Viz:Attach(replay)
 				cb:SetEnabled(false)
 				cb:SetTooltip(function(tooltip)
 					GameTooltip_SetTitle(tooltip, label)
-					GameTooltip_AddNormalLine(tooltip, L["Non-Global on another character. Log in as them and enable Global in Saved data to include them."])
+					GameTooltip_AddNormalLine(tooltip, L["Stored per-character. Log in as them and switch to Global in Saved data to include them."])
 				end)
 			end
 		end

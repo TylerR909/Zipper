@@ -1639,8 +1639,8 @@ function ns.Replay:CollectStats(sessions)
 		{ L["Flight path"], FormatClock(flightTime) },
 		{ L["Idle"], FormatClock(idle) },
 		{ L["AFK"], FormatClock(afk) },
-		{ L["Camped"], FormatClock(camp) },
-		{ L["Slept"], FormatClock(slept) },
+		{ L["Camping"], FormatClock(camp) },
+		{ L["Sleeping"], FormatClock(slept) },
 		{ L["Dungeons"], FormatClock(inside[party]) },
 		{ L["Raids"], FormatClock(inside[raid]) },
 		{ L["Battlegrounds"], FormatClock(inside[pvp]) },
@@ -1659,7 +1659,7 @@ function ns.Replay:CollectStats(sessions)
 		{ L["Quests picked up"], Comma(accepts) },
 		{ L["Quests turned in"], Comma(turnins) },
 		{ L["Deaths"], Comma(deaths) },
-		{ header = L["Moments"] },
+		{ header = L["Events"] },
 		{ L["Summons"], Comma(summons) },
 		{ L["Hearths"], Comma(hearths) },
 		{ L["Teleports"], Comma(portals) },
@@ -1768,7 +1768,7 @@ function ns.Replay:TravelTooltip(pin)
 end
 
 function ns.Replay:GroupTooltip(pin)
-	GameTooltip:SetText(L["Joined Party"], 0.45, 0.75, 1)
+	GameTooltip:SetText(L["Joined party"], 0.45, 0.75, 1)
 	local people = ns.DB:JoinsAt(ns.DB.char, pin.when or 0)
 	if #people == 0 then
 		local count = tonumber(pin.extra) or 0
@@ -2000,7 +2000,7 @@ function ns.Replay:CompanyRows(sessions)
 	if #report == 0 then
 		return {}
 	end
-	local rows = { { header = L["Company"] } }
+	local rows = { { header = L["Played With"] } }
 	local shown = math.min(8, #report)
 	for i = 1, shown do
 		local person = report[i]
@@ -2469,17 +2469,17 @@ function ns.Replay:ShowBlocked(key, label, pending)
 	if self.blockedText then
 		if pending == "purgePrivate" then
 			self.blockedText:SetText(string.format(
-				L["%s's Non-Global journey is marked for delete. Log in as them once to finish wiping it, or open Saved data."],
+				L["%s's local data is queued for deletion. Log in as them to finish deleting it, or cancel in Saved data."],
 				label
 			))
 		elseif pending == "toGlobal" then
 			self.blockedText:SetText(string.format(
-				L["%s's journey is not on this character yet. Log in as them once to finish moving it to Global, or open Saved data to change your mind."],
+				L["Log in as %s once to finish moving their data to Global, or cancel in Saved data."],
 				label
 			))
 		else
 			self.blockedText:SetText(string.format(
-				L["%s's data is Non-Global; can't access it from this character. Globalize their data in Saved data to view."],
+				L["%s's data is stored per-character. Log in as them and switch to Global in Saved data to view it here."],
 				label
 			))
 		end
@@ -2511,15 +2511,15 @@ end
 function ns.Replay:ScopeCaption()
 	if self.blockedKey and self.blockedLabel then
 		if self.blockedPending == "toGlobal" then
-			return string.format(L["%s is waiting on a login before their journey is Global here."], self.blockedLabel)
+			return string.format(L["Log in as %s to finish moving their data to Global."], self.blockedLabel)
 		end
-		return string.format(L["%s's journey is Non-Global on this character."], self.blockedLabel)
+		return string.format(L["%s's data is stored per-character."], self.blockedLabel)
 	end
 	local who = ns.DB:JourneyLabel(ns.DB.char)
 	local other = ns.DB.viewKey and ns.DB.playerKey and ns.DB.viewKey ~= ns.DB.playerKey
 	local count = #ns.DB:Sessions()
 	if other then
-		return string.format(L["%s's saved journey. %d sessions. Recording continues on this character."], who, count)
+		return string.format(L["Viewing %s (%d sessions). Recording continues on your current character."], who, count)
 	end
 	if self.mode == "level" then
 		if not self.levelLo then
@@ -2548,9 +2548,9 @@ function ns.Replay:ScopeCaption()
 	end
 	if self.mode == "all" then
 		if count <= 1 then
-			return L["Every session on this character, added together. There is only one so far, so this matches the recording in progress."]
+			return L["All sessions on this character (1 session)."]
 		end
-		return string.format(L["Every session on this character, added together. %d sessions."], count)
+		return string.format(L["All sessions on this character (%d sessions)."], count)
 	end
 	if self.mode == "span" then
 		local lo = self.sessionLo or self.index or 1
@@ -2562,14 +2562,14 @@ function ns.Replay:ScopeCaption()
 		return string.format(L["%d sessions selected."], picked)
 	end
 	if self.mode == "one" then
-		return L["Only the session you picked in the list."]
+		return L["Selected session."]
 	end
 	local session = ns.DB:Current()
 	local elapsed = 0
 	if session then
 		elapsed = (ns.DB:SessionStop(session) or session.s) - session.s
 	end
-	return string.format(L["The recording in progress, including reloads a few minutes apart. %s so far."], FormatClock(elapsed))
+	return string.format(L["Current session (%s so far)."], FormatClock(elapsed))
 end
 
 local function MergePieces(pieces)
@@ -2738,7 +2738,7 @@ function ns.Replay:UpdateReadout()
 	end
 	local sessions = self.sessions or {}
 	if not self.t0 or not self.t1 then
-		self.timeText:SetText(L["No path yet. Walk somewhere and Zipper will keep the points."])
+		self.timeText:SetText(L["No path recorded yet. Move around to start recording."])
 		if self.timeMissing then
 			self.timeMissing:Hide()
 		end
@@ -2869,7 +2869,7 @@ function ns.Replay:ChapterName(kind, mapID, chapter)
 	local zone = self:MapTitle(mapID)
 	if kind == "hearth" then
 		if zone and zone ~= "" and zone ~= L["Zone"] then
-			return string.format(L["Hearthed - %s"], zone)
+			return string.format(L["Hearthed · %s"], zone)
 		end
 		return L["Hearthed"]
 	elseif kind == "teleport" then
@@ -6431,9 +6431,9 @@ function ns.Replay:EnsureMapLegend()
 
 	y = y - 10
 	local hints = {
-		L["Left click: show or hide the route."],
-		L["Right click: open the replay and show the route."],
-		L["Shift+right click: open settings."],
+		L["Left-click: show or hide the route."],
+		L["Right-click: open the replay and show the route."],
+		L["Shift+Right-click: open settings."],
 	}
 	for i = 1, #hints do
 		local hint = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")

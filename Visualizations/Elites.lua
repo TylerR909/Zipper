@@ -10,8 +10,8 @@ local PARTS = {
 ns.Viz:Register({
 	id = "elites",
 	label = L["Elite"],
-	title = L["Elites and rares"],
-	note = L["Rare elites are counted with the elites."],
+	title = L["Kills by Mob Type"],
+	note = L["Rare elites count as elites."],
 	display = "stacks",
 	displays = { "stacks", "share" },
 	Build = function(summary)
@@ -21,7 +21,7 @@ ns.Viz:Register({
 		end
 		local footer = nil
 		if (summary.unplacedKills or 0) > 0 then
-			footer = L["Older sessions stored a kill total without a place."]
+			footer = L["Older sessions only recorded total kills, without location or level details."]
 		end
 		return {
 			rows = ns.Viz:LevelRows(summary, { "normal", "elite", "rare" }),

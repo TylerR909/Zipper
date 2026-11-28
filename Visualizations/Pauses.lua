@@ -3,9 +3,9 @@ local L = ns.L
 
 ns.Viz:Register({
 	id = "pauses",
-	label = L["Pauses"],
-	title = L["Pauses"],
-	note = L["What're you up to when you're not moving or fighting?"],
+	label = L["Downtime & Activities"],
+	title = L["Downtime & Activities"],
+	note = "",
 	display = "meters",
 	displays = { "meters", "pie" },
 	Build = function(summary)

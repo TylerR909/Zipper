@@ -3006,7 +3006,7 @@ function ns.DB:FindCleanupSessions(opts)
 							if preset == "quiet" then
 								if info.quiet and (not maxSeconds or info.duration <= maxSeconds) then
 									matched = true
-									reason = L["Quiet stop"]
+									reason = L["Inactive"]
 								end
 							elseif preset == "idle" then
 								if info.duration >= 60
@@ -3035,7 +3035,7 @@ function ns.DB:FindCleanupSessions(opts)
 									and (not keepCraftFish or not info.hasCraftOrFish)
 								then
 									matched = true
-									reason = L["Short stop"]
+									reason = L["Short"]
 								end
 							end
 							if matched then

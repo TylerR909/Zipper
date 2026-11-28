@@ -18,7 +18,7 @@ function ns.Viz:CompanyModel(summary)
 	end
 	local footer = nil
 	if (summary.unplacedKills or 0) > 0 then
-		footer = L["Older sessions stored a kill total without a place."]
+		footer = L["Older sessions only recorded total kills, without location or level details."]
 	end
 	return {
 		rows = self:LevelRows(summary, { "grouped", "solo" }),
@@ -30,8 +30,8 @@ end
 ns.Viz:Register({
 	id = "company",
 	label = L["Grouped"],
-	title = L["Grouped and solo"],
-	note = L["Kills with other players, and solo."],
+	title = L["Solo vs. Group Kills"],
+	note = "",
 	display = "stacks",
 	displays = DISPLAYS,
 	Build = function(summary)

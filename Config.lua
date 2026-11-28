@@ -89,7 +89,7 @@ function ns.Config:ReminderText()
 	else
 		span = string.format(L["%d minutes"], minutes)
 	end
-	return string.format(L["Zipper has accumulated %s of data which can be lost. Suggest `/reload` to save it forever."], span)
+	return string.format(L["Zipper has %s of unsaved data. /reload to save it."], span)
 end
 
 function ns.Config:Get()
@@ -312,8 +312,8 @@ end
 
 local PAGES = {
 	{ key = "general", label = L["General"] },
-	{ key = "road", label = L["The road"] },
-	{ key = "moments", label = L["Moments"] },
+	{ key = "road", label = L["Travel & Activities"] },
+	{ key = "moments", label = L["Events"] },
 	{ key = "saved", label = L["Saved data"] },
 }
 
@@ -438,7 +438,7 @@ function ns.Config:CreateFrame()
 
 	local remindLabel = general:CreateFontString(nil, "ARTWORK", "GameFontNormal")
 	remindLabel:SetPoint("TOPLEFT", 20, -52)
-	remindLabel:SetText(L["How often"])
+	remindLabel:SetText(L["Reminder interval"])
 
 	local slider = CreateFrame("Slider", "ZipperConfigRemindSlider", general, "UISliderTemplate")
 	slider:SetPoint("TOPLEFT", 28, -76)
@@ -464,7 +464,7 @@ function ns.Config:CreateFrame()
 
 	local glanceLabel = general:CreateFontString(nil, "ARTWORK", "GameFontNormal")
 	glanceLabel:SetPoint("TOPLEFT", 16, -112)
-	glanceLabel:SetText(L["Trail on the map"])
+	glanceLabel:SetText(L["Map trail length"])
 
 	local glanceText = general:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
 	glanceText:SetPoint("LEFT", glanceLabel, "RIGHT", 10, 0)
@@ -499,7 +499,7 @@ function ns.Config:CreateFrame()
 	glanceHint:SetPoint("TOPLEFT", 28, -162)
 	glanceHint:SetPoint("RIGHT", general, "RIGHT", -16, 0)
 	glanceHint:SetJustifyH("LEFT")
-	glanceHint:SetText(L["Solid back to this point, then a short fade. The replay panel has its own slider."])
+	glanceHint:SetText(L["How much of your recent path stays visible on the world map before fading out. Replay has its own slider."])
 
 	local markers = AddCheck(general, "ZipperConfigMarkers", L["Show event markers on the map"])
 	markers:SetPoint("TOPLEFT", 12, -196)
@@ -507,20 +507,20 @@ function ns.Config:CreateFrame()
 		ns.Config:SetShowMarkers(self:GetChecked())
 	end)
 
-	local ghostRed = AddCheck(general, "ZipperConfigGhostRed", L["Red ghost trail"])
+	local ghostRed = AddCheck(general, "ZipperConfigGhostRed", L["Show ghost path in red"])
 	ghostRed:SetPoint("TOPLEFT", 12, -228)
 	ghostRed:SetScript("OnClick", function(self)
 		ns.Config:SetGhostRed(self:GetChecked())
 	end)
 
-	local milestones = AddCheck(general, "ZipperConfigMilestones", L["Milestone Summaries"])
+	local milestones = AddCheck(general, "ZipperConfigMilestones", L["Level-up chat summaries"])
 	milestones:SetPoint("TOPLEFT", 12, -260)
 	milestones:SetScript("OnClick", function(self)
 		ns.Config:SetMilestoneSummaries(self:GetChecked())
 	end)
 
 	local boxes = { remind = remind, showMarkers = markers, ghostRed = ghostRed, milestoneSummaries = milestones }
-	local roadNote = PageNote(pages.road, L["Unchecking a type stops new records of it. Saved history stays."])
+	local roadNote = PageNote(pages.road, L["Choose what Zipper records. Turning an option off won't delete existing data."])
 	for i = 1, #ROAD do
 		local entry = ROAD[i]
 		local box = AddCheck(pages.road, "ZipperConfig" .. entry.key, entry.label)
@@ -533,7 +533,7 @@ function ns.Config:CreateFrame()
 	end
 	roadNote:SetShown(true)
 
-	PageNote(pages.moments, L["Unchecking a type stops new records of it. Saved history stays."])
+	PageNote(pages.moments, L["Choose what Zipper records. Turning an option off won't delete existing data."])
 	for i = 1, #MOMENTS do
 		local entry = MOMENTS[i]
 		local column = (i - 1) % 2
@@ -558,10 +558,10 @@ function ns.Config:CreateFrame()
 	isoNote:SetPoint("TOPLEFT", sizeText, "BOTTOMLEFT", 0, -10)
 	isoNote:SetPoint("RIGHT", pages.saved, "RIGHT", -16, 0)
 	isoNote:SetJustifyH("LEFT")
-	isoNote:SetText(L["Pick Global or Non-Global for each character. Non-Global keeps that journey in a per-character save so other characters load less, but they cannot replay it until you make it Global again."])
+	isoNote:SetText(L["Global data is shared across all characters. Per-character data only loads on that character, reducing memory use on alts, and can't be viewed from other characters."])
 
-	-- Column widths match RefreshIsolationList: name | size | Global | Non-Global
-	local ISO_SIZE_W, ISO_GLOBAL_W, ISO_PRIVATE_W = 72, 70, 90
+	-- Column widths match RefreshIsolationList: name | size | Global | Per-character
+	local ISO_SIZE_W, ISO_GLOBAL_W, ISO_PRIVATE_W = 72, 70, 96
 	local isoHeader = CreateFrame("Frame", nil, pages.saved)
 	isoHeader:SetPoint("TOPLEFT", isoNote, "BOTTOMLEFT", 0, -12)
 	isoHeader:SetPoint("RIGHT", pages.saved, "RIGHT", -36, 0)
@@ -585,7 +585,7 @@ function ns.Config:CreateFrame()
 	isoPrivateHead:SetPoint("RIGHT", 0, 0)
 	isoPrivateHead:SetWidth(ISO_PRIVATE_W)
 	isoPrivateHead:SetJustifyH("CENTER")
-	isoPrivateHead:SetText(L["Non-Global"])
+	isoPrivateHead:SetText(L["Per-character"])
 
 	-- Purge / quiet controls sit on a bottom footer so the character list can stretch.
 	local savedFooter = CreateFrame("Frame", nil, pages.saved)
@@ -664,7 +664,7 @@ function ns.Config:CreateFrame()
 		ns.Config:ConfirmPurge()
 	end)
 
-	local quiet = AddCheck(savedFooter, "ZipperConfigSkipQuiet", L["Skip quiet stops"])
+	local quiet = AddCheck(savedFooter, "ZipperConfigSkipQuiet", L["Auto-delete empty sessions"])
 	quiet:SetPoint("TOPLEFT", purgeWrap, "BOTTOMLEFT", -4, -10)
 	quiet:SetScript("OnClick", function(self)
 		ns.Config:SetSkipQuiet(self:GetChecked())
@@ -674,7 +674,7 @@ function ns.Config:CreateFrame()
 	quietNote:SetPoint("TOPLEFT", quiet, "BOTTOMLEFT", 28, 2)
 	quietNote:SetPoint("RIGHT", savedFooter, "RIGHT", 0, 0)
 	quietNote:SetJustifyH("LEFT")
-	quietNote:SetText(L["The next login drops a stop where you never turned in a quest, fought, died, or walked 250 yards from where you arrived. Checking mail or the auction house does not keep it."])
+	quietNote:SetText(L["On your next login, automatically discard sessions with no kills, quests, deaths, or 250+ yards of travel (such as quick mail or auction house visits)."])
 
 	local cleanupBtn = CreateFrame("Button", "ZipperConfigDropQuiet", savedFooter, "UIPanelButtonTemplate")
 	cleanupBtn:SetSize(160, 22)
@@ -835,15 +835,15 @@ function ns.Config:IsolationTooltip(row)
 		return nil
 	end
 	if row.pending == "purgePrivate" then
-		return L["You must log in to this character to finish deleting its Non-Global journey."]
+		return L["Log in as this character to finish deleting its local data."]
 	end
 	if row.pending == "toGlobal" then
-		return L["You must log in to this character to migrate its data to Global."]
+		return L["Log in as this character to move its data to Global."]
 	end
 	if row.pending == "toPrivate" then
-		return L["You must log in to this character to migrate its data to Non-Global."]
+		return L["Log in as this character to move its data to Per-character."]
 	end
-	return L["You must log in to this character to migrate its data to Non-Global/Global."]
+	return L["Log in as this character to finish moving its data."]
 end
 
 local function IsolationClicked(wantGlobal, box)
@@ -978,7 +978,7 @@ function ns.Config:PaintSize()
 	if not self.sizeText then
 		return
 	end
-	local text = string.format(L["Saved journeys  %s"], FormatBytes(self.accountBytes))
+	local text = string.format(L["Total saved: %s"], FormatBytes(self.accountBytes))
 	local rate = self:GrowthText()
 	if rate ~= "" then
 		text = text .. "\n" .. rate
@@ -1200,7 +1200,7 @@ function ns.Config:ConfirmPurge()
 				if dialog.text then
 					if dialog.deferredPurge then
 						dialog.text:SetText(string.format(
-							L["Delete %s?\n\nIts Non-Global journey is wiped the next time that character logs in.\n\nType gone forever to confirm."],
+							L["Delete %s?\n\nThis character's local data will be deleted the next time you log in as them.\n\nType gone forever to confirm."],
 							name
 						))
 					else
@@ -1246,9 +1246,9 @@ function ns.Config:ConfirmPurge()
 					ns.Config:RefreshIsolationList()
 					ns.Config:RefreshPurgeList()
 					if deferred then
-						ns:Print(string.format(L["%s will be wiped the next time that character logs in."], name))
+						ns:Print(string.format(L["%s's data will be deleted the next time you log in as them."], name))
 					else
-						ns:Print(string.format(L["%s is gone."], name))
+						ns:Print(string.format(L["Deleted all saved data for %s."], name))
 					end
 				end
 			end,
@@ -1260,8 +1260,8 @@ end
 local CLEANUP_PRESETS = {
 	{
 		id = "quiet",
-		label = L["Quiet stops"],
-		note = L["Stops with no kills, quests, level-ups, events, or 250 yards of travel."],
+		label = L["Inactive sessions"],
+		note = L["Sessions with no kills, quests, level-ups, events, or 250+ yards of travel."],
 		defaultCap = true,
 		usesPreCap = false,
 		usesCraftFish = false,
@@ -1284,7 +1284,7 @@ local CLEANUP_PRESETS = {
 	},
 	{
 		id = "short",
-		label = L["Short stops"],
+		label = L["Short sessions"],
 		note = L["Sessions under 15 minutes with no combat, quests, instances, or XP."],
 		defaultCap = true,
 		usesPreCap = true,
@@ -1417,7 +1417,7 @@ function ns.Config:CreateCleanupFrame()
 	local prevBtn
 	for i = 1, #CLEANUP_PRESETS do
 		local meta = CLEANUP_PRESETS[i]
-		local btn = MakeCleanupButton(frame, meta.label, 108)
+		local btn = MakeCleanupButton(frame, meta.label, 118)
 		if prevBtn then
 			btn:SetPoint("LEFT", prevBtn, "RIGHT", 6, 0)
 		else
@@ -1432,7 +1432,7 @@ function ns.Config:CreateCleanupFrame()
 	end
 
 	-- Scope row
-	local scopeAll = MakeCleanupButton(frame, L["All Global"], 86)
+	local scopeAll = MakeCleanupButton(frame, L["All characters"], 104)
 	scopeAll:SetPoint("TOPLEFT", 16, -80)
 	scopeAll:SetScript("OnClick", function()
 		ns.Config.cleanupScope = "all"
@@ -1678,20 +1678,20 @@ function ns.Config:RefreshCleanup()
 	self.cleanupGuardPreCap:SetAlpha(meta.usesPreCap and 1 or 0.45)
 	self.cleanupGuardPreCap.tipText = meta.usesPreCap
 		and L["Skip sessions recorded below level 60 so leveling history is not flagged."]
-		or L["Not used by this preset. Quiet and idle stops can be found at any level; sessions with XP, kills, quests, or instances are always protected."]
+		or L["Not used by this preset. Inactive and mostly-idle sessions can occur at any level; sessions with XP, kills, quests, or instances are always protected."]
 
 	self.cleanupGuardCap:SetChecked(meta.id == "short" or (self.cleanupCap15 and true or false))
 	self.cleanupGuardCap:SetEnabled(meta.id ~= "short")
 	self.cleanupGuardCap:SetAlpha(meta.id ~= "short" and 1 or 0.45)
 	self.cleanupGuardCap.tipText = meta.id == "short"
-		and L["Always on for Short stops, which only looks for sessions under 15 minutes."]
-		or L["Leave sessions longer than 15 minutes out of the results."]
+		and L["Always on for Short sessions, which only matches sessions under 15 minutes."]
+		or L["Exclude sessions longer than 15 minutes."]
 
 	self.cleanupGuardCraft:SetChecked(not meta.usesCraftFish or (self.cleanupKeepCraft ~= false))
 	self.cleanupGuardCraft:SetEnabled(meta.usesCraftFish)
 	self.cleanupGuardCraft:SetAlpha(meta.usesCraftFish and 1 or 0.45)
 	self.cleanupGuardCraft.tipText = meta.usesCraftFish
-		and L["Leave sessions where you crafted or fished out of the results."]
+		and L["Exclude sessions with crafting or fishing."]
 		or L["Always on for this preset. Sessions with crafting or fishing are never flagged here."]
 
 	self.cleanupNote:SetText(meta.note)

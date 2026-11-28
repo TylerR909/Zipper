@@ -11,7 +11,7 @@ ns.Viz:Register({
 	id = "roles",
 	label = L["Roles"],
 	title = L["Roles"],
-	note = L["Time spent as Tank, Healer, or DPS."],
+	note = "",
 	display = "meters",
 	displays = { "meters", "pie" },
 	Build = function(summary)

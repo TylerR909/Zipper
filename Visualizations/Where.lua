@@ -110,7 +110,7 @@ end
 ns.Viz:Register({
 	id = "where",
 	label = L["Where"],
-	title = L["Where time went"],
+	title = L["Time spent"],
 	note = "",
 	display = "pie",
 	displays = { "pie", "stacks", "share" },
