@@ -91,11 +91,10 @@ local function LevelMarks(sessions, dings, journey)
 	local Kind = ns.Kind
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:Track(session, journey)
-		for i = 1, #(track.ek or {}) do
-			if track.ek[i] == Kind.LEVEL then
-				local level = track.ea and track.ea[i]
-				local when = session.s + (track.et[i] or 0)
+		ns.DB:EachEvent(journey, session, function(offset, kind, _, _, _, extra)
+			if kind == Kind.LEVEL then
+				local level = extra
+				local when = session.s + (offset or 0)
 				if type(level) == "number" and level > 0 then
 					local key = when .. ":" .. level
 					if not seen[key] then
@@ -104,7 +103,7 @@ local function LevelMarks(sessions, dings, journey)
 					end
 				end
 			end
-		end
+		end)
 	end
 	return SortDings(dings)
 end
@@ -630,7 +629,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 	end
 
 	local function pieceKey(session, index, clips)
-		local track = ns.DB:Track(session, activeJourney)
+		local pts, evs = ns.DB:TrackCounts(session, activeJourney)
 		local xpSum = 0
 		if type(session.xpBy) == "table" then
 			for _, row in pairs(session.xpBy) do
@@ -645,8 +644,8 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			tostring(session.seen or 0),
 			tostring(session.role or -1),
 			tostring(xpSum),
-			tostring(#track.t),
-			tostring(#(track.ek or {})),
+			tostring(pts),
+			tostring(evs),
 		}
 		for i = 1, #clips do
 			bits[#bits + 1] = tostring(clips[i][1]) .. "-" .. tostring(clips[i][2])
@@ -677,7 +676,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 						row.span = row.span + seconds
 					end
 				end)
-				local track = ns.DB:Track(session, activeJourney)
+				local track = ns.DB:ReadTrack(session, activeJourney)
 				local modes = track.mode
 				if not modes or #modes < #track.t then
 					modes = replay:InferModes(track)
@@ -1202,7 +1201,7 @@ function ns.Viz:UpdateCharDropdown(text)
 end
 
 function ns.Viz:Refresh(sessions)
-	if not self.pane or ns.Replay.pane ~= "charts" then
+	if not self.pane or ns.Replay.pane ~= "charts" or not self.pane:IsVisible() then
 		return
 	end
 	sessions = sessions or ns.Replay.sessions or {}
@@ -1332,7 +1331,7 @@ function ns.Viz:Select(id)
 	self.chartId = id
 	if not ns.Replay.expanded then
 		ns.Replay:SetExpanded(true)
-	elseif self.pane and self.pane:IsShown() then
+	elseif self.pane and self.pane:IsVisible() then
 		self:Draw()
 	end
 	self:StyleTabs()
@@ -1377,7 +1376,7 @@ function ns.Viz:PlaceBox(left, top, right, bottom)
 	self.pane:SetPoint("BOTTOMRIGHT", -right, bottom)
 	self.pane:Show()
 	self:LayoutBody()
-	if self.summary then
+	if self.summary and self.pane:IsVisible() then
 		self:Draw()
 	end
 end
@@ -1781,7 +1780,7 @@ function ns.Viz:Width()
 end
 
 function ns.Viz:Draw()
-	if not self.content or not self.pane or not self.pane:IsShown() then
+	if not self.content or not self.pane or not self.pane:IsVisible() then
 		return
 	end
 	local chart = self:Chart()
@@ -2200,7 +2199,7 @@ function ns.Viz:Attach(replay)
 	self.content = content
 	pane:SetScript("OnSizeChanged", function()
 		ns.Viz:LayoutBody()
-		if ns.Replay.expanded and ns.Viz.pane and ns.Viz.pane:IsShown() then
+		if ns.Replay.expanded and ns.Viz.pane and ns.Viz.pane:IsVisible() then
 			ns.Viz:Draw()
 		end
 	end)

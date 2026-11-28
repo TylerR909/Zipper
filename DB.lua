@@ -1482,6 +1482,24 @@ function ns.DB:LoadedTrack(session, host)
 	return nil
 end
 
+-- Read a session's track without pinning a packed Z3 string into host.tracks.
+-- Live/already-unpacked tracks return their existing table; packed history
+-- unpacks transiently so charts and summaries do not retain ~20+ MB of tables.
+function ns.DB:ReadTrack(session, host)
+	host = host or self:HostFor(session)
+	if not session or not host or type(host.tracks) ~= "table" then
+		return EmptyTrack()
+	end
+	local raw = host.tracks[session.id]
+	if type(raw) == "table" then
+		return EnsureTrack(raw)
+	end
+	if type(raw) == "string" then
+		return EnsureTrack(self:UnpackTrack(raw))
+	end
+	return EmptyTrack()
+end
+
 function ns.DB:TrackCounts(session, host)
 	host = host or self:HostFor(session)
 	if not session or not host or type(host.tracks) ~= "table" then

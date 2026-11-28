@@ -1471,7 +1471,7 @@ function ns.Replay:CollectStats(sessions)
 			turnins = turnins + (session.quests or 0)
 			levels = levels + ns.DB:LevelsGained(session)
 		end
-		local track = ns.DB:Track(session)
+		local track = ns.DB:ReadTrack(session)
 		samples = samples + #track.t
 		local modes = track.mode
 		if not modes or #modes < #track.t then
@@ -2422,6 +2422,9 @@ function ns.Replay:RefreshStats(sessions)
 end
 
 function ns.Replay:UpdateRecap(sessions)
+	if not self.frame or not self.frame:IsShown() then
+		return
+	end
 	if self.pane == "charts" and ns.Viz and ns.Viz.Refresh then
 		ns.Viz:Refresh(sessions)
 		return
@@ -2991,7 +2994,7 @@ function ns.Replay:CollectChapters(sessions)
 	}
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:Track(session)
+		local track = ns.DB:ReadTrack(session)
 		local modes = track.mode
 		if not modes or #modes < #track.t then
 			modes = self:InferModes(track)
@@ -3701,8 +3704,10 @@ function ns.Replay:ReloadView()
 	elseif self.playhead > t1 then
 		self.playhead = t1
 	end
-	self:RefreshList()
-	self:UpdateReadout()
+	if self.frame and self.frame:IsShown() then
+		self:RefreshList()
+		self:UpdateReadout()
+	end
 end
 
 function ns.Replay:HidePathTip()
@@ -4954,7 +4959,6 @@ function ns.Replay:OnUpdate(_, elapsed)
 	if GetTime() - (self.readoutAt or 0) >= 0.5 then
 		self.readoutAt = GetTime()
 		self:ExtendLiveT1()
-		self:UpdateRecap()
 		self:RefreshList()
 		self:UpdateReadout()
 	end
@@ -5036,6 +5040,7 @@ function ns.Replay:HookMap()
 		end
 		ns.Replay:HideMapLegend()
 		ns.Replay:ClearOverlay()
+		ns.Replay.pathBuf = nil
 	end)
 	local canvas = self:Canvas()
 	if canvas then
