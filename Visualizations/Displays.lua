@@ -379,7 +379,7 @@ end
 -- One horizontal bar per row. Segments share a count, so they share one axis.
 -- Absolute: the longest row fills the track. Share: every row fills the track,
 -- and the split is that row alone. clock formats the numbers as hours.
-local function DrawStacks(viz, rows, parts, footer, share, clock)
+local function DrawStacks(viz, rows, parts, footer, share, clock, percent)
 	if #rows == 0 or #parts == 0 then
 		viz:Empty()
 		return
@@ -394,7 +394,7 @@ local function DrawStacks(viz, rows, parts, footer, share, clock)
 	local function columnWidth(part)
 		local text = L[part.text] or ""
 		local header = (#text * 6) + 10
-		local floorW = clock and 58 or 48
+		local floorW = clock and 58 or ((share and percent) and 44 or 54)
 		if header < floorW then
 			header = floorW
 		end
@@ -539,6 +539,15 @@ local function DrawStacks(viz, rows, parts, footer, share, clock)
 			end
 			num:SetText(amount(total))
 		else
+			local pctUsed = 0
+			local lastPart = 0
+			if share and percent and total > 0 then
+				for p = 1, nParts do
+					if (row[parts[p].key] or 0) > 0 then
+						lastPart = p
+					end
+				end
+			end
 			for p = 1, nParts do
 				local value = row[parts[p].key] or 0
 				local num = viz:Font()
@@ -550,7 +559,25 @@ local function DrawStacks(viz, rows, parts, footer, share, clock)
 				else
 					num:SetTextColor(0.45, 0.43, 0.38)
 				end
-				num:SetText(amount(value))
+				if share and percent then
+					if total > 0 and value > 0 then
+						local pct
+						if p == lastPart then
+							pct = math.max(0, 100 - pctUsed)
+						else
+							pct = math.floor((value / total) * 100 + 0.5)
+							if pctUsed + pct > 100 then
+								pct = 100 - pctUsed
+							end
+							pctUsed = pctUsed + pct
+						end
+						num:SetText(string.format("%d%%", pct))
+					else
+						num:SetText("0%")
+					end
+				else
+					num:SetText(amount(value))
+				end
 			end
 		end
 		y = y + 18
@@ -927,7 +954,7 @@ ns.Viz:RegisterDisplay("share", {
 		model = model or {}
 		local parts = model.parts
 		if type(parts) == "table" and #parts > 0 then
-			DrawStacks(viz, model.rows or {}, parts, model.footer, true, model.clock and true or false)
+			DrawStacks(viz, model.rows or {}, parts, model.footer, true, model.clock and true or false, model.percent and true or false)
 		else
 			local rows, foot = modelRows(model)
 			DrawShare(viz, rows, foot)

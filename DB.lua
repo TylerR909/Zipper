@@ -1597,6 +1597,33 @@ function ns.DB:NoteProgress()
 	session.em = maxXP
 end
 
+function ns.DB:NoteXP(level, kills, quests, other, dungeon)
+	local session = self.session
+	if not session or type(level) ~= "number" or level <= 0 or level > 200 then
+		return false
+	end
+	kills = (type(kills) == "number" and kills > 0) and math.floor(kills + 0.5) or 0
+	quests = (type(quests) == "number" and quests > 0) and math.floor(quests + 0.5) or 0
+	other = (type(other) == "number" and other > 0) and math.floor(other + 0.5) or 0
+	dungeon = (type(dungeon) == "number" and dungeon > 0) and math.floor(dungeon + 0.5) or 0
+	if kills == 0 and quests == 0 and other == 0 and dungeon == 0 then
+		return false
+	end
+	if type(session.xpBy) ~= "table" then
+		session.xpBy = {}
+	end
+	local row = session.xpBy[level]
+	if type(row) ~= "table" then
+		row = { 0, 0, 0, 0 }
+		session.xpBy[level] = row
+	end
+	row[1] = (row[1] or 0) + kills
+	row[2] = (row[2] or 0) + quests
+	row[3] = (row[3] or 0) + other
+	row[4] = (row[4] or 0) + dungeon
+	return true
+end
+
 function ns.DB:NoteLevelUp(level, now)
 	local host = self.record
 	if not host or type(level) ~= "number" or level <= 0 then
@@ -2650,6 +2677,9 @@ function ns.DB:SessionWorthKeeping(journey, session)
 		return true
 	end
 	if (session.kills or 0) > 0 or (session.quests or 0) > 0 then
+		return true
+	end
+	if type(session.xpBy) == "table" and next(session.xpBy) ~= nil then
 		return true
 	end
 	if type(session.lv) == "number" and type(session.el) == "number" and session.el > session.lv then

@@ -1030,6 +1030,198 @@ function ns.GPS:OnKill(attackerGUID, targetGUID)
 	end
 end
 
+function ns.GPS:ResetXP()
+	self.xpLevel = nil
+	self.xpValue = nil
+	self.xpMax = nil
+	self.xpPending = {}
+	self.xpSkipped = {}
+	self.xpPendingQuest = 0
+	self.xpSawCombat = false
+	self.xpSawDungeon = false
+	self.xpFlushGen = (self.xpFlushGen or 0) + 1
+	self.xpFlushRetries = 0
+end
+
+function ns.GPS:InitXP()
+	self:ResetXP()
+	local level = UnitLevel and UnitLevel("player")
+	local xp = UnitXP and UnitXP("player")
+	local maxXP = UnitXPMax and UnitXPMax("player")
+	if IsPlainNumber(level) and level > 0 and IsPlainNumber(xp) and xp >= 0 and IsPlainNumber(maxXP) and maxXP > 0 then
+		self.xpLevel = level
+		self.xpValue = xp
+		self.xpMax = maxXP
+	end
+end
+
+function ns.GPS:SampleXP()
+	local level = UnitLevel and UnitLevel("player")
+	local xp = UnitXP and UnitXP("player")
+	local maxXP = UnitXPMax and UnitXPMax("player")
+	if not IsPlainNumber(level) or level <= 0 or not IsPlainNumber(xp) or xp < 0 or not IsPlainNumber(maxXP) then
+		return false
+	end
+	local maxLevel = GetMaxPlayerLevel and GetMaxPlayerLevel()
+	if maxXP <= 0 and (not IsPlainNumber(maxLevel) or level < maxLevel) then
+		return false
+	end
+	if not self.xpLevel then
+		if maxXP > 0 then
+			self.xpLevel = level
+			self.xpValue = xp
+			self.xpMax = maxXP
+		end
+		return false
+	end
+	if level < self.xpLevel then
+		return false
+	end
+	local gained = false
+	self.xpPending = self.xpPending or {}
+	self.xpSkipped = self.xpSkipped or {}
+	if level == self.xpLevel then
+		local delta = xp - (self.xpValue or 0)
+		if delta <= 0 then
+			-- Never overwrite the baseline downward (e.g. stale 0 or pre-level-up wrap).
+			return false
+		end
+		self.xpPending[level] = (self.xpPending[level] or 0) + delta
+		gained = true
+	else
+		local rem = (self.xpMax or 0) - (self.xpValue or 0)
+		if rem > 0 then
+			self.xpPending[self.xpLevel] = (self.xpPending[self.xpLevel] or 0) + rem
+			gained = true
+		end
+		if level > self.xpLevel + 1 then
+			for mid = self.xpLevel + 1, level - 1 do
+				self.xpSkipped[#self.xpSkipped + 1] = mid
+			end
+		end
+		if xp > 0 and maxXP > 0 then
+			self.xpPending[level] = (self.xpPending[level] or 0) + xp
+			gained = true
+		end
+	end
+	self.xpLevel = level
+	self.xpValue = xp
+	self.xpMax = maxXP
+	return gained
+end
+
+function ns.GPS:FlushXP(force, skipSample)
+	if not skipSample then
+		self:SampleXP()
+	end
+	local pending = self.xpPending
+	local levels = {}
+	if type(pending) == "table" then
+		for lv, amount in pairs(pending) do
+			if type(lv) == "number" and type(amount) == "number" and amount > 0 then
+				levels[#levels + 1] = lv
+			end
+		end
+	end
+	local questLeft = (type(self.xpPendingQuest) == "number" and self.xpPendingQuest > 0) and self.xpPendingQuest or 0
+	local sawCombat = self.xpSawCombat and true or false
+	local sawDungeon = self.xpSawDungeon and true or false
+	if #levels == 0 then
+		if not force and (questLeft > 0 or sawCombat) and (self.xpFlushRetries or 0) < 2 then
+			self.xpFlushRetries = (self.xpFlushRetries or 0) + 1
+			self:ScheduleXPFlush(0.2)
+			return
+		end
+		self.xpPending = {}
+		self.xpSkipped = {}
+		self.xpPendingQuest = 0
+		self.xpSawCombat = false
+		self.xpSawDungeon = false
+		self.xpFlushRetries = 0
+		return
+	end
+	local skipped = self.xpSkipped or {}
+	self.xpPending = {}
+	self.xpSkipped = {}
+	self.xpPendingQuest = 0
+	self.xpSawCombat = false
+	self.xpSawDungeon = false
+	self.xpFlushRetries = 0
+	table.sort(levels)
+	local changed = false
+	-- Attribute quest XP from newest (highest) level down so a preceding kill
+	-- in the same window stays credited as a kill rather than quest overflow.
+	local assigned = {}
+	for i = #levels, 1, -1 do
+		local lv = levels[i]
+		local total = pending[lv]
+		local q = 0
+		if questLeft > 0 then
+			q = math.min(total, questLeft)
+			questLeft = questLeft - q
+		end
+		local rest = total - q
+		local k, o, d = 0, 0, 0
+		if rest > 0 then
+			if sawCombat then
+				if sawDungeon then
+					d = rest
+				else
+					k = rest
+				end
+			else
+				o = rest
+			end
+		end
+		assigned[lv] = { k, q, o, d }
+	end
+	-- Multi-level jump (e.g. a low-level quest dinging 2+ levels): distribute
+	-- any remaining quest reward across the skipped intermediate levels.
+	if questLeft > 0 and #skipped > 0 then
+		local n = #skipped
+		local each = math.floor(questLeft / n)
+		local used = 0
+		for i = 1, n do
+			local lv = skipped[i]
+			local share = (i == n) and (questLeft - used) or each
+			used = used + share
+			if share > 0 then
+				if assigned[lv] then
+					assigned[lv][2] = assigned[lv][2] + share
+				else
+					assigned[lv] = { 0, share, 0, 0 }
+					levels[#levels + 1] = lv
+				end
+			end
+		end
+		table.sort(levels)
+	end
+	for i = 1, #levels do
+		local lv = levels[i]
+		local row = assigned[lv]
+		if row and ns.DB:NoteXP(lv, row[1], row[2], row[3], row[4]) then
+			changed = true
+		end
+	end
+	if changed then
+		Notify()
+	end
+end
+
+function ns.GPS:ScheduleXPFlush(delay)
+	local gen = (self.xpFlushGen or 0) + 1
+	self.xpFlushGen = gen
+	if C_Timer and C_Timer.After then
+		C_Timer.After(delay or 0.15, function()
+			if self.active and self.xpFlushGen == gen then
+				self:FlushXP(false)
+			end
+		end)
+	else
+		self:FlushXP(true)
+	end
+end
+
 function ns.GPS:CombatLocked()
 	if not InCombatLockdown then
 		return false
@@ -1077,6 +1269,9 @@ function ns.GPS:EnsureEvents()
 	add("PLAYER_FLAGS_CHANGED")
 	add("PLAYER_DEAD")
 	add("PLAYER_LEVEL_UP")
+	add("PLAYER_LEVEL_CHANGED")
+	add("PLAYER_XP_UPDATE")
+	add("CHAT_MSG_COMBAT_XP_GAIN")
 	add("PLAYER_UNGHOST")
 	add("QUEST_ACCEPTED")
 	add("QUEST_TURNED_IN")
@@ -1189,14 +1384,39 @@ function ns.GPS:OnEvent(event, ...)
 				end
 			end
 		end
+	elseif event == "PLAYER_LEVEL_CHANGED" then
+		if self:SampleXP() then
+			self:ScheduleXPFlush()
+		end
+	elseif event == "PLAYER_XP_UPDATE" then
+		local unit = ...
+		if unit == nil or (not (issecretvalue and issecretvalue(unit)) and unit == "player") then
+			if self:SampleXP() then
+				self:ScheduleXPFlush()
+			end
+		end
+	elseif event == "CHAT_MSG_COMBAT_XP_GAIN" then
+		local inInst = self:ReadInstance() ~= nil
+		if self.xpSawCombat and self.xpSawDungeon ~= inInst then
+			self:FlushXP(true, true)
+		end
+		self.xpSawCombat = true
+		self.xpSawDungeon = inInst
+		self:SampleXP()
+		self:ScheduleXPFlush()
 	elseif event == "PLAYER_UNGHOST" then
 		self:SyncGhost()
 	elseif event == "QUEST_ACCEPTED" then
 		local questID = ...
 		self:MarkOrUnplaced(Kind.QUEST_ACCEPT, questID or 0)
 	elseif event == "QUEST_TURNED_IN" then
-		local questID = ...
+		local questID, xpReward = ...
 		self:MarkOrUnplaced(Kind.QUEST_TURNIN, questID or 0)
+		if IsPlainNumber(xpReward) and xpReward > 0 then
+			self.xpPendingQuest = (self.xpPendingQuest or 0) + xpReward
+			self:SampleXP()
+			self:ScheduleXPFlush()
+		end
 	elseif event == "CONFIRM_SUMMON" then
 		self:OnConfirmSummon()
 	elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
@@ -1297,6 +1517,7 @@ function ns.GPS:Start(continued)
 	self:SyncAFK()
 	self:SyncTaxi()
 	self:SyncRole()
+	self:InitXP()
 	self:NotifyActivities("OnStart")
 
 	if not self.ticker then
@@ -1308,6 +1529,7 @@ function ns.GPS:Start(continued)
 end
 
 function ns.GPS:Stop()
+	self:FlushXP(true)
 	self:NotifyActivities("OnStop")
 	self.activeSpans = {}
 	self.active = false

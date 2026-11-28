@@ -211,6 +211,10 @@ local function EmptyLevel(level)
 		normal = 0,
 		elite = 0,
 		rare = 0,
+		xpKills = 0,
+		xpDungeons = 0,
+		xpQuests = 0,
+		xpOther = 0,
 	}
 end
 
@@ -336,6 +340,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 	local whereByLevel = {}
 	local recorded = 0
 	local unplacedKills = 0
+	local olderXP = false
 	local counts = { kills = 0, turnins = 0, accepts = 0, deaths = 0 }
 	local zones = {}
 	local characters = {}
@@ -473,6 +478,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			zones = {},
 			recorded = 0,
 			unplacedKills = 0,
+			olderXP = false,
 			counts = { kills = 0, turnins = 0, accepts = 0, deaths = 0 },
 		}
 	end
@@ -508,6 +514,9 @@ function ns.Viz:Summarize(replay, sessions, entries)
 		addNums(counts, src.counts)
 		recorded = recorded + (src.recorded or 0)
 		unplacedKills = unplacedKills + (src.unplacedKills or 0)
+		if src.olderXP then
+			olderXP = true
+		end
 		if charRow then
 			charRow.seconds = charRow.seconds + (src.recorded or 0)
 		end
@@ -526,6 +535,10 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			into.normal = into.normal + row.normal
 			into.elite = into.elite + row.elite
 			into.rare = into.rare + row.rare
+			into.xpKills = into.xpKills + (row.xpKills or 0)
+			into.xpDungeons = into.xpDungeons + (row.xpDungeons or 0)
+			into.xpQuests = into.xpQuests + (row.xpQuests or 0)
+			into.xpOther = into.xpOther + (row.xpOther or 0)
 		end
 		for level, row in pairs(src.whereByLevel) do
 			noteLevel(level)
@@ -618,11 +631,20 @@ function ns.Viz:Summarize(replay, sessions, entries)
 
 	local function pieceKey(session, index, clips)
 		local track = ns.DB:Track(session, activeJourney)
+		local xpSum = 0
+		if type(session.xpBy) == "table" then
+			for _, row in pairs(session.xpBy) do
+				if type(row) == "table" then
+					xpSum = xpSum + (row[1] or 0) + (row[2] or 0) + (row[3] or 0) + (row[4] or 0)
+				end
+			end
+		end
 		local bits = {
 			activeCharKey,
 			tostring(session.id or index),
 			tostring(session.seen or 0),
 			tostring(session.role or -1),
+			tostring(xpSum),
 			tostring(#track.t),
 			tostring(#(track.ek or {})),
 		}
@@ -903,6 +925,35 @@ function ns.Viz:Summarize(replay, sessions, entries)
 				end
 			end
 		end
+		if #clips > 0 then
+			if type(session.xpBy) == "table" then
+				local lo = levelClip and replay.levelLo or nil
+				local hi = levelClip and (replay.levelHi or lo) or nil
+				for lv, row in pairs(session.xpBy) do
+					if type(lv) == "number" and lv > 0 and lv <= 200 and type(row) == "table" then
+						if not levelClip or (lv >= lo and lv <= hi) then
+							local k = type(row[1]) == "number" and row[1] > 0 and row[1] or 0
+							local q = type(row[2]) == "number" and row[2] > 0 and row[2] or 0
+							local o = type(row[3]) == "number" and row[3] > 0 and row[3] or 0
+							local d = type(row[4]) == "number" and row[4] > 0 and row[4] or 0
+							if k > 0 or q > 0 or o > 0 or d > 0 then
+								local bucket = piece.buckets[lv]
+								if not bucket then
+									bucket = EmptyLevel(lv)
+									piece.buckets[lv] = bucket
+								end
+								bucket.xpKills = bucket.xpKills + k
+								bucket.xpDungeons = bucket.xpDungeons + d
+								bucket.xpQuests = bucket.xpQuests + q
+								bucket.xpOther = bucket.xpOther + o
+							end
+						end
+					end
+				end
+			elseif (ns.DB:LevelsGained(session) or 0) > 0 then
+				piece.olderXP = true
+			end
+		end
 		if not levelClip then
 			local missing = (session.kills or 0) - killEvents
 			if missing > 0 then
@@ -1077,6 +1128,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 		levels = levels,
 		zones = zoneList,
 		unplacedKills = unplacedKills,
+		olderXP = olderXP,
 		recorded = recorded,
 		idle = idleShown,
 		counts = counts,

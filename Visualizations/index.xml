@@ -4,6 +4,7 @@
 	<Script file="Travel.lua"/>
 	<Script file="Places.lua"/>
 	<Script file="Levels.lua"/>
+	<Script file="XP.lua"/>
 	<Script file="Grouped.lua"/>
 	<Script file="Share.lua"/>
 	<Script file="Pyramid.lua"/>
