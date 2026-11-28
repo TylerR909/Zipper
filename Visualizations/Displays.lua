@@ -24,6 +24,16 @@ local GROUP_R, GROUP_G, GROUP_B = 0.35, 0.62, 0.95
 local SOLO_R, SOLO_G, SOLO_B = 0.78, 0.76, 0.70
 local ZONE_R, ZONE_G, ZONE_B = 0.93, 0.78, 0.35
 
+local DEFAULT_SHARE_PARTS = {
+	{ key = "grouped", text = "Grouped", r = GROUP_R, g = GROUP_G, b = GROUP_B },
+	{ key = "solo", text = "Solo", r = SOLO_R, g = SOLO_G, b = SOLO_B },
+}
+
+local PCT_STR = {}
+for pct = 0, 100 do
+	PCT_STR[pct] = pct .. "%"
+end
+
 local function ShownSlices(slices)
 	local shown = {}
 	local total = 0
@@ -578,123 +588,320 @@ local function DrawPartGroups(viz, rows, parts, footer, clock)
 	DrawFoot(viz, footer, y)
 end
 
--- One horizontal bar per row. Segments share a count, so they share one axis.
--- Absolute: the longest row fills the track. Share: every row fills the track,
--- and the split is that row alone. clock formats the numbers as hours.
-local function DrawStacks(viz, rows, parts, footer, share, clock, percent)
+-- One horizontal bar per row with a pinned interactive legend above the scroll.
+-- Numbers stay out of the way until hovering a legend button (reveals that
+-- part's % down every row) or hovering a row (full breakdown tooltip). Clicking
+-- a legend button isolates that part; clicking again or right-clicking restores all.
+local function DrawStacks(viz, rows, parts, footer, share, clock)
 	if #rows == 0 or #parts == 0 then
 		viz:Empty()
 		return
 	end
 	local nParts = #parts
+	local nRows = #rows
 	local function amount(value)
 		if clock then
 			return ns.Viz:Clock(value)
 		end
 		return ns.Viz:Comma(value)
 	end
-	local function columnWidth(part)
-		local text = L[part.text] or ""
-		local header = (#text * 6) + 10
-		local floorW = clock and 58 or ((share and percent) and 44 or 54)
-		if header < floorW then
-			header = floorW
+
+	-- Validate any active legend isolation against this chart's parts.
+	local isolatedIdx = nil
+	if viz.isolatedPart ~= nil then
+		for p = 1, nParts do
+			if parts[p].key == viz.isolatedPart then
+				isolatedIdx = p
+				break
+			end
 		end
-		if header > 96 then
-			header = 96
+		if not isolatedIdx then
+			viz.isolatedPart = nil
 		end
-		return header
 	end
-	local widths = {}
-	local usedW = 0
+
+	-- Pre-calculate part labels, selection totals, per-row totals, and rounded
+	-- percents once per Draw so hover interactions do zero allocations.
+	local partLabels = {}
+	local partActiveLabels = {}
+	local partTotals = {}
+	local grandTotal = 0
 	for p = 1, nParts do
-		widths[p] = columnWidth(parts[p])
-		usedW = usedW + widths[p]
+		local label = L[parts[p].text] or ""
+		partLabels[p] = label
+		partActiveLabels[p] = "› " .. label
+		partTotals[p] = 0
 	end
+
+	local rowTotals = {}
+	local rowPcts = {}
 	local maxTotal = 0
-	for i = 1, #rows do
+	local maxIsolated = 0
+	local isolatedKey = isolatedIdx and parts[isolatedIdx].key or nil
+	for i = 1, nRows do
+		local row = rows[i]
 		local total = 0
 		for p = 1, nParts do
-			total = total + (rows[i][parts[p].key] or 0)
+			local value = row[parts[p].key] or 0
+			total = total + value
+			partTotals[p] = partTotals[p] + value
 		end
-		rows[i].stackTotal = total
+		grandTotal = grandTotal + total
+		rowTotals[i] = total
+		rowPcts[i] = PartPercents(row, parts, total)
 		if total > maxTotal then
 			maxTotal = total
 		end
+		if isolatedKey then
+			local isoVal = row[isolatedKey] or 0
+			if isoVal > maxIsolated then
+				maxIsolated = isoVal
+			end
+		end
 	end
-	local axis = maxTotal
+
+	local selectionRow = {}
+	for p = 1, nParts do
+		selectionRow[parts[p].key] = partTotals[p]
+	end
+	local selectionPcts = PartPercents(selectionRow, parts, grandTotal)
+
+	local axis = isolatedIdx and maxIsolated or maxTotal
 	if axis < 1 then
 		axis = 1
 	end
+
 	local width = viz:Width()
-	local nameW = 52
-	local gap = 6
-	local totalW = clock and 64 or 44
-	local columns = width - nameW - usedW - gap
-	-- A column per part clips the clocks once several places have time.
-	-- One total stays, and the part names move onto a legend.
-	local legend = columns < 24
-	local barMax = columns
-	if legend then
-		barMax = width - nameW - totalW - gap
-		if barMax < 24 then
-			barMax = 24
+	local probe = viz:Font()
+	local labelW = 0
+	for i = 1, nRows do
+		probe:SetText(rows[i].label or "")
+		local w = math.ceil(probe:GetStringWidth() or 0)
+		if w > labelW then
+			labelW = w
 		end
 	end
-	local y = 2
-	local right0 = nameW + barMax + gap
-	local rightEdge = {}
-	if legend then
-		local x = 0
-		for p = 1, nParts do
-			local part = parts[p]
-			local text = L[part.text]
-			local w = (#text * 6) + 16
-			if x > 0 and x + w > width then
-				y = y + 14
-				x = 0
-			end
-			local swatch = viz:Bar()
-			swatch:SetPoint("TOPLEFT", x, -(y + 2))
-			swatch:SetSize(8, 8)
-			swatch:SetVertexColor(part.r, part.g, part.b, 1)
-			local font = viz:Font()
-			font:SetPoint("TOPLEFT", x + 10, -y)
-			font:SetWidth(w - 10)
-			font:SetTextColor(part.r, part.g, part.b)
-			font:SetText(text)
-			x = x + w
-		end
-		y = y + 16
+	if labelW < 36 then
+		labelW = 36
+	end
+	labelW = labelW + 8
+
+	local isolatedMagnitude = (isolatedIdx ~= nil and not share)
+	if isolatedMagnitude then
+		probe:SetText(amount(maxIsolated))
 	else
-		local running = 0
-		for p = 1, nParts do
-			running = running + widths[p]
-			rightEdge[p] = right0 + running
-			local part = parts[p]
-			local font = viz:Font()
-			font:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", rightEdge[p], -y)
-			font:SetWidth(widths[p])
-			font:SetJustifyH("RIGHT")
-			font:SetTextColor(part.r, part.g, part.b)
-			font:SetText(L[part.text])
-		end
-		y = y + 16
+		probe:SetText("100%")
 	end
-	for i = 1, #rows do
+	local readoutW = math.ceil(probe:GetStringWidth() or 0) + 6
+	if readoutW < 34 then
+		readoutW = 34
+	end
+
+	local btnWidths = {}
+	for p = 1, nParts do
+		probe:SetText(partLabels[p])
+		local w = math.ceil(probe:GetStringWidth() or 0) + 26
+		if w < 44 then
+			w = 44
+		end
+		if w > width then
+			w = width
+		end
+		btnWidths[p] = w
+	end
+	probe:Hide()
+
+	local gap = 6
+	local barMax = width - labelW - readoutW - gap
+	if barMax < 24 then
+		local avail = width - readoutW - gap - 24
+		if avail < labelW then
+			labelW = math.max(24, avail)
+		end
+		barMax = width - labelW - readoutW - gap
+		if barMax < 12 then
+			barMax = 12
+		end
+	end
+
+	local rowViews = {}
+	local function applyLegendHover(hoverIdx)
+		if isolatedIdx then
+			return
+		end
+		local showPart = hoverIdx and parts[hoverIdx] or nil
+		for i = 1, nRows do
+			local rv = rowViews[i]
+			if rv then
+				local readout = rv.readout
+				if hoverIdx then
+					local value = rows[i][showPart.key] or 0
+					local pct = rowPcts[i][hoverIdx] or 0
+					readout:SetText(PCT_STR[pct] or (pct .. "%"))
+					if value > 0 then
+						readout:SetTextColor(showPart.r, showPart.g, showPart.b)
+					else
+						readout:SetTextColor(0.45, 0.43, 0.38)
+					end
+					readout:Show()
+				else
+					readout:Hide()
+				end
+				local segBars = rv.segBars
+				for p = 1, nParts do
+					local bar = segBars[p]
+					if bar then
+						if hoverIdx == nil or p == hoverIdx then
+							bar:SetAlpha(1)
+						else
+							bar:SetAlpha(0.22)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- Pinned interactive legend above the scroll area.
+	local btnH = 20
+	local btnGapX = 4
+	local btnGapY = 4
+	local lx, ly = 0, 0
+	for p = 1, nParts do
+		local part = parts[p]
+		local w = btnWidths[p]
+		if lx > 0 and lx + w > width then
+			lx = 0
+			ly = ly + btnH + btnGapY
+		end
+		local btn = viz:LegendButton()
+		if btn then
+			local isIsolated = (isolatedIdx == p)
+			local isDimmed = (isolatedIdx ~= nil and not isIsolated)
+			btn:SetPoint("TOPLEFT", viz.legendBar, "TOPLEFT", lx, -ly)
+			btn:SetSize(w, btnH)
+			btn.swatch:SetVertexColor(part.r, part.g, part.b, 1)
+			btn.label:SetText(partLabels[p])
+			btn.label:SetTextColor(part.r, part.g, part.b)
+			local function paintBtn(hovered)
+				if isIsolated then
+					btn:SetBackdropColor(0.24, 0.19, 0.08, 0.95)
+					btn:SetBackdropBorderColor(0.93, 0.78, 0.35, 1)
+					btn:SetAlpha(1)
+				elseif hovered then
+					btn:SetBackdropColor(0.16, 0.14, 0.10, 0.95)
+					btn:SetBackdropBorderColor(part.r, part.g, part.b, 0.9)
+					btn:SetAlpha(1)
+				elseif isDimmed then
+					btn:SetBackdropColor(0.06, 0.05, 0.05, 0.65)
+					btn:SetBackdropBorderColor(0.20, 0.18, 0.14, 0.6)
+					btn:SetAlpha(0.45)
+				else
+					btn:SetBackdropColor(0.09, 0.08, 0.07, 0.85)
+					btn:SetBackdropBorderColor(0.28, 0.24, 0.16, 0.9)
+					btn:SetAlpha(1)
+				end
+			end
+			paintBtn(false)
+			local partTotal = partTotals[p]
+			local selPct = selectionPcts[p] or 0
+			local partTipRight = nil
+			btn.onEnter = function(self)
+				paintBtn(true)
+				applyLegendHover(p)
+				if not GameTooltip then
+					return
+				end
+				if not partTipRight then
+					if grandTotal > 0 then
+						partTipRight = string.format("%s (%d%%)", amount(partTotal), selPct)
+					else
+						partTipRight = amount(partTotal)
+					end
+				end
+				GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+				GameTooltip:SetText(partLabels[p], part.r, part.g, part.b)
+				GameTooltip:AddDoubleLine(L["Total"], partTipRight, 0.78, 0.76, 0.70, 0.93, 0.90, 0.78)
+				GameTooltip:AddLine(isIsolated and L["Click to show all."] or L["Click to isolate."], 0.62, 0.60, 0.54, true)
+				GameTooltip:Show()
+			end
+			btn.onLeave = function(self)
+				paintBtn(false)
+				applyLegendHover(nil)
+				if GameTooltip and GameTooltip:IsOwned(self) then
+					GameTooltip:Hide()
+				end
+			end
+			btn.onClick = function(_, mouseButton)
+				if mouseButton == "RightButton" then
+					if viz.isolatedPart == nil then
+						return
+					end
+					viz.isolatedPart = nil
+				elseif viz.isolatedPart == part.key then
+					viz.isolatedPart = nil
+				else
+					viz.isolatedPart = part.key
+				end
+				viz:Draw()
+			end
+		end
+		lx = lx + w + btnGapX
+	end
+	viz:SetLegendHeight(ly + btnH)
+
+	local barH = 12
+	local rowStep = 20
+	local y = 2
+	for i = 1, nRows do
 		local row = rows[i]
+		local total = rowTotals[i]
+		local pcts = rowPcts[i]
 		local name = viz:Font()
-		name:SetPoint("TOPLEFT", 0, -y)
-		name:SetWidth(nameW - 4)
+		name:SetPoint("TOPLEFT", 0, -(y + 3))
+		name:SetWidth(labelW - 4)
 		name:SetTextColor(0.78, 0.76, 0.70)
 		name:SetText(row.label)
-		local total = row.stackTotal or 0
-		if total > 0 and (share or axis > 0) then
+
+		-- Subtle full-width groove behind every row so stacked magnitude and
+		-- isolated share are immediately readable against 100%.
+		local track = viz:Bar()
+		track:SetPoint("TOPLEFT", labelW, -(y + 4))
+		track:SetSize(barMax, barH)
+		track:SetVertexColor(0.10, 0.09, 0.08, 1)
+
+		local segBars = {}
+		local segs = {}
+		if isolatedIdx then
+			local part = parts[isolatedIdx]
+			local value = row[part.key] or 0
+			if value > 0 then
+				local w
+				if share then
+					w = total > 0 and math.floor((value / total) * barMax + 0.5) or 0
+				else
+					w = math.floor((value / axis) * barMax + 0.5)
+				end
+				if w < 2 then
+					w = math.min(2, barMax)
+				elseif w > barMax then
+					w = barMax
+				end
+				if w > 0 then
+					local bar = viz:Bar()
+					bar:SetPoint("TOPLEFT", labelW, -(y + 4))
+					bar:SetSize(w, barH)
+					bar:SetVertexColor(part.r, part.g, part.b, 1)
+					segBars[isolatedIdx] = bar
+					segs[1] = { x0 = labelW, x1 = labelW + w, p = isolatedIdx, bar = bar }
+				end
+			end
+		elseif total > 0 and (share or axis > 0) then
 			local full = barMax
 			if not share then
 				full = math.floor((total / axis) * barMax + 0.5)
 				if full < 2 then
-					full = 2
+					full = math.min(2, barMax)
 				end
 			end
 			local used = 0
@@ -721,79 +928,78 @@ local function DrawStacks(viz, rows, parts, footer, share, clock, percent)
 					end
 					if w > 0 then
 						local bar = viz:Bar()
-						bar:SetPoint("TOPLEFT", nameW + used, -(y + 3))
-						bar:SetSize(w, 8)
+						bar:SetPoint("TOPLEFT", labelW + used, -(y + 4))
+						bar:SetSize(w, barH)
 						bar:SetVertexColor(parts[p].r, parts[p].g, parts[p].b, 1)
+						segBars[p] = bar
+						segs[#segs + 1] = { x0 = labelW + used, x1 = labelW + used + w, p = p, bar = bar }
 						used = used + w
 					end
 				end
 			end
 		end
-		local pcts = PartPercents(row, parts, total)
-		if legend then
-			local num = viz:Font()
-			num:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", right0 + totalW, -y)
-			num:SetWidth(totalW)
-			num:SetJustifyH("RIGHT")
-			if total > 0 then
-				num:SetTextColor(0.93, 0.90, 0.78)
-			else
-				num:SetTextColor(0.45, 0.43, 0.38)
-			end
-			num:SetText(amount(total))
-		else
-			for p = 1, nParts do
-				local value = row[parts[p].key] or 0
-				local num = viz:Font()
-				num:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", rightEdge[p], -y)
-				num:SetWidth(widths[p])
-				num:SetJustifyH("RIGHT")
-				if value > 0 then
-					num:SetTextColor(0.93, 0.90, 0.78)
-				else
-					num:SetTextColor(0.45, 0.43, 0.38)
-				end
-				if share and percent then
-					num:SetText(string.format("%d%%", pcts[p]))
-				else
-					num:SetText(amount(value))
-				end
-			end
-		end
-		local tipLines = {}
-		for p = 1, nParts do
-			local part = parts[p]
+
+		local readout = viz:Font()
+		readout:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", width, -(y + 3))
+		readout:SetWidth(readoutW)
+		readout:SetJustifyH("RIGHT")
+		if isolatedIdx then
+			local part = parts[isolatedIdx]
 			local value = row[part.key] or 0
-			local rightText = amount(value)
-			if total > 0 then
-				rightText = string.format("%s (%d%%)", rightText, pcts[p])
+			if isolatedMagnitude then
+				readout:SetText(amount(value))
+			else
+				local pct = pcts[isolatedIdx] or 0
+				readout:SetText(PCT_STR[pct] or (pct .. "%"))
 			end
-			tipLines[#tipLines + 1] = {
-				left = L[part.text],
-				right = rightText,
-				r = part.r,
-				g = part.g,
-				b = part.b,
-			}
+			if value > 0 then
+				readout:SetTextColor(part.r, part.g, part.b)
+			else
+				readout:SetTextColor(0.45, 0.43, 0.38)
+			end
+		else
+			readout:Hide()
 		end
-		if total > 0 then
-			tipLines[#tipLines + 1] = {
-				left = L["Total"],
-				right = amount(total),
-				r = 0.78,
-				g = 0.76,
-				b = 0.70,
-			}
-		end
+		rowViews[i] = { readout = readout, segBars = segBars }
+
 		local hit = viz:Hit()
-		local hitTop = y - 1
-		hit:SetPoint("TOPLEFT", 0, -hitTop)
-		hit:SetSize(width, 16)
-		hit.topY = hitTop
-		hit.botY = hitTop + 16
+		hit:SetPoint("TOPLEFT", 0, -y)
+		hit:SetSize(width, rowStep)
+		hit.topY = y
+		hit.botY = y + rowStep
 		hit.tipTitle = row.label
-		hit.tipLines = tipLines
-		y = y + 18
+		hit.segs = segs
+		hit.tipBuilder = function()
+			local tipLines = {}
+			for p = 1, nParts do
+				local part = parts[p]
+				local value = row[part.key] or 0
+				local rightText = amount(value)
+				if total > 0 then
+					rightText = string.format("%s (%d%%)", rightText, pcts[p])
+				end
+				tipLines[#tipLines + 1] = {
+					partIndex = p,
+					left = partLabels[p],
+					activeLeft = partActiveLabels[p],
+					right = rightText,
+					r = part.r,
+					g = part.g,
+					b = part.b,
+				}
+			end
+			if total > 0 then
+				tipLines[#tipLines + 1] = {
+					left = L["Total"],
+					right = amount(total),
+					r = 0.78,
+					g = 0.76,
+					b = 0.70,
+				}
+			end
+			return tipLines
+		end
+		y = y + rowStep
 	end
 	DrawFoot(viz, footer, y)
 end
@@ -1077,98 +1283,6 @@ local function DrawPyramid(viz, rows, footer)
 	DrawFoot(viz, footer, y)
 end
 
--- 100% stacked bar: each row fills the bar; split is that row's grouped then solo.
-local function DrawShare(viz, rows, footer)
-	if #rows == 0 then
-		viz:Empty()
-		return
-	end
-	local width = viz:Width()
-	local nameW = 52
-	local numW = 64
-	local gap = 6
-	local barMax = width - nameW - (2 * numW) - gap
-	if barMax < 24 then
-		barMax = 24
-	end
-	local y = 2
-	local right0 = nameW + barMax + gap
-	local groupLeg = viz:Font()
-	groupLeg:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", right0 + numW, -y)
-	groupLeg:SetWidth(numW)
-	groupLeg:SetJustifyH("RIGHT")
-	groupLeg:SetTextColor(GROUP_R, GROUP_G, GROUP_B)
-	groupLeg:SetText(L["Grouped"])
-	local soloLeg = viz:Font()
-	soloLeg:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", right0 + (2 * numW), -y)
-	soloLeg:SetWidth(numW)
-	soloLeg:SetJustifyH("RIGHT")
-	soloLeg:SetTextColor(SOLO_R, SOLO_G, SOLO_B)
-	soloLeg:SetText(L["Solo"])
-	y = y + 16
-	for i = 1, #rows do
-		local row = rows[i]
-		local grouped = row.grouped or 0
-		local solo = row.solo or 0
-		local total = grouped + solo
-		local name = viz:Font()
-		name:SetPoint("TOPLEFT", 0, -y)
-		name:SetWidth(nameW - 4)
-		name:SetTextColor(0.78, 0.76, 0.70)
-		name:SetText(row.label)
-		if total > 0 then
-			local gW = math.floor((grouped / total) * barMax + 0.5)
-			if grouped > 0 and solo > 0 then
-				if gW < 1 then
-					gW = 1
-				end
-				if gW > barMax - 1 then
-					gW = barMax - 1
-				end
-			elseif grouped > 0 then
-				gW = barMax
-			else
-				gW = 0
-			end
-			local sW = barMax - gW
-			if grouped > 0 and gW > 0 then
-				local bar = viz:Bar()
-				bar:SetPoint("TOPLEFT", nameW, -(y + 3))
-				bar:SetSize(gW, 8)
-				bar:SetVertexColor(GROUP_R, GROUP_G, GROUP_B, 1)
-			end
-			if solo > 0 and sW > 0 then
-				local bar = viz:Bar()
-				bar:SetPoint("TOPLEFT", nameW + gW, -(y + 3))
-				bar:SetSize(sW, 8)
-				bar:SetVertexColor(SOLO_R, SOLO_G, SOLO_B, 1)
-			end
-		end
-		local groupNum = viz:Font()
-		groupNum:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", right0 + numW, -y)
-		groupNum:SetWidth(numW)
-		groupNum:SetJustifyH("RIGHT")
-		if grouped > 0 then
-			groupNum:SetTextColor(0.93, 0.90, 0.78)
-		else
-			groupNum:SetTextColor(0.45, 0.43, 0.38)
-		end
-		groupNum:SetText(ns.Viz:Comma(grouped))
-		local soloNum = viz:Font()
-		soloNum:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", right0 + (2 * numW), -y)
-		soloNum:SetWidth(numW)
-		soloNum:SetJustifyH("RIGHT")
-		if solo > 0 then
-			soloNum:SetTextColor(0.93, 0.90, 0.78)
-		else
-			soloNum:SetTextColor(0.45, 0.43, 0.38)
-		end
-		soloNum:SetText(ns.Viz:Comma(solo))
-		y = y + 18
-	end
-	DrawFoot(viz, footer, y)
-end
-
 local function modelRows(model)
 	if type(model) ~= "table" then
 		return {}, nil
@@ -1239,12 +1353,10 @@ ns.Viz:RegisterDisplay("share", {
 	Draw = function(viz, model)
 		model = model or {}
 		local parts = model.parts
-		if type(parts) == "table" and #parts > 0 then
-			DrawStacks(viz, model.rows or {}, parts, model.footer, true, model.clock and true or false, model.percent and true or false)
-		else
-			local rows, foot = modelRows(model)
-			DrawShare(viz, rows, foot)
+		if type(parts) ~= "table" or #parts == 0 then
+			parts = DEFAULT_SHARE_PARTS
 		end
+		DrawStacks(viz, model.rows or {}, parts, model.footer, true, model.clock and true or false)
 	end,
 })
 

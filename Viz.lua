@@ -1326,6 +1326,9 @@ function ns.Viz:PlaceTabs()
 end
 
 function ns.Viz:Select(id)
+	if self.chartId ~= id then
+		self.isolatedPart = nil
+	end
 	self.chartId = id
 	if not ns.Replay.expanded then
 		ns.Replay:SetExpanded(true)
@@ -1379,10 +1382,121 @@ function ns.Viz:PlaceBox(left, top, right, bottom)
 	end
 end
 
+local function ShowHitTooltip(f, activePart)
+	if not GameTooltip or not f.tipTitle then
+		return
+	end
+	if f.tipLines == nil and type(f.tipBuilder) == "function" then
+		f.tipLines = f.tipBuilder(f)
+	end
+	GameTooltip:SetOwner(f, "ANCHOR_LEFT")
+	GameTooltip:SetText(f.tipTitle, 1, 0.86, 0.45)
+	local lines = f.tipLines
+	if type(lines) == "table" then
+		for i = 1, #lines do
+			local line = lines[i]
+			local isActive = activePart ~= nil and line.partIndex == activePart
+			local leftText = (isActive and line.activeLeft) or line.left or ""
+			if line.right ~= nil then
+				local rr, rg, rb
+				if isActive then
+					rr, rg, rb = 1, 0.96, 0.85
+				else
+					rr = line.rr or 0.93
+					rg = line.rg or 0.90
+					rb = line.rb or 0.78
+				end
+				GameTooltip:AddDoubleLine(
+					leftText,
+					line.right,
+					line.r or 0.93,
+					line.g or 0.90,
+					line.b or 0.78,
+					rr,
+					rg,
+					rb
+				)
+			else
+				GameTooltip:AddLine(leftText, line.r or 0.78, line.g or 0.76, line.b or 0.70, true)
+			end
+		end
+	end
+	GameTooltip:Show()
+end
+
+local function SetRowSegmentFocus(f, activePart)
+	local segs = f.segs
+	if not segs then
+		return
+	end
+	for i = 1, #segs do
+		local bar = segs[i].bar
+		if bar then
+			if activePart == nil or segs[i].p == activePart then
+				bar:SetAlpha(1)
+			else
+				bar:SetAlpha(0.65)
+			end
+		end
+	end
+end
+
+local function HitCursorPart(f)
+	local segs = f.segs
+	if not segs or #segs == 0 then
+		return nil
+	end
+	local left = f:GetLeft()
+	if not left then
+		return nil
+	end
+	local scale = f:GetEffectiveScale()
+	if not scale or scale <= 0 then
+		return nil
+	end
+	local rawX = GetCursorPosition()
+	local cx = (rawX / scale) - left
+	for i = 1, #segs do
+		local seg = segs[i]
+		if cx >= seg.x0 and cx < seg.x1 then
+			return seg.p
+		end
+	end
+	return nil
+end
+
+local function ClearHitHover(f)
+	f:SetScript("OnUpdate", nil)
+	if f.activePart ~= nil then
+		f.activePart = nil
+		SetRowSegmentFocus(f, nil)
+	end
+	if f.hl then
+		f.hl:Hide()
+	end
+	if GameTooltip and GameTooltip:IsOwned(f) then
+		GameTooltip:Hide()
+	end
+end
+
+local function HitOnUpdate(f)
+	if not f:IsMouseOver() or (ns.Viz.scroll and not ns.Viz.scroll:IsMouseOver()) then
+		ClearHitHover(f)
+		return
+	end
+	local activePart = HitCursorPart(f)
+	if activePart ~= f.activePart then
+		f.activePart = activePart
+		SetRowSegmentFocus(f, activePart)
+		ShowHitTooltip(f, activePart)
+	end
+end
+
 function ns.Viz:Begin()
 	self.barN = 0
 	self.fontN = 0
 	self.hitN = 0
+	self.legendN = 0
 	for i = 1, #(self.bars or {}) do
 		self.bars[i]:Hide()
 	end
@@ -1391,6 +1505,10 @@ function ns.Viz:Begin()
 	end
 	for i = 1, #(self.hits or {}) do
 		local hit = self.hits[i]
+		hit:SetScript("OnUpdate", nil)
+		hit.activePart = nil
+		hit.segs = nil
+		hit.tipBuilder = nil
 		if GameTooltip and GameTooltip:IsOwned(hit) then
 			GameTooltip:Hide()
 		end
@@ -1399,6 +1517,17 @@ function ns.Viz:Begin()
 		end
 		hit:Hide()
 	end
+	for i = 1, #(self.legendButtons or {}) do
+		local btn = self.legendButtons[i]
+		btn.onEnter = nil
+		btn.onLeave = nil
+		btn.onClick = nil
+		if GameTooltip and GameTooltip:IsOwned(btn) then
+			GameTooltip:Hide()
+		end
+		btn:Hide()
+	end
+	self:SetLegendHeight(0)
 end
 
 function ns.Viz:UpdateHits()
@@ -1410,6 +1539,7 @@ function ns.Viz:UpdateHits()
 	local scroll = self.scroll
 	local offset = scroll and (scroll:GetVerticalScroll() or 0) or 0
 	local viewH = scroll and (scroll:GetHeight() or 0) or 0
+	local scrollHovered = not scroll or scroll:IsMouseOver()
 	for i = 1, count do
 		local hit = hits[i]
 		local visible = true
@@ -1418,13 +1548,11 @@ function ns.Viz:UpdateHits()
 		end
 		if visible then
 			hit:Show()
+			if (not scrollHovered or not hit:IsMouseOver()) and (hit.activePart ~= nil or (hit.hl and hit.hl:IsShown()) or (GameTooltip and GameTooltip:IsOwned(hit))) then
+				ClearHitHover(hit)
+			end
 		else
-			if hit.hl then
-				hit.hl:Hide()
-			end
-			if GameTooltip and GameTooltip:IsOwned(hit) then
-				GameTooltip:Hide()
-			end
+			ClearHitHover(hit)
 			hit:Hide()
 		end
 	end
@@ -1436,6 +1564,7 @@ function ns.Viz:Hit()
 	if not hit then
 		hit = CreateFrame("Frame", nil, self.content)
 		hit:EnableMouse(true)
+		hit:EnableMouseWheel(true)
 		hit:RegisterForDrag("LeftButton")
 		hit:SetScript("OnDragStart", function()
 			local rf = ns.Replay and ns.Replay.frame
@@ -1450,6 +1579,25 @@ function ns.Viz:Hit()
 				ns.Replay:SaveWindow()
 			end
 		end)
+		hit:SetScript("OnMouseWheel", function(_, delta)
+			local scroll = ns.Viz.scroll
+			if not scroll then
+				return
+			end
+			if ScrollFrameTemplate_OnMouseWheel then
+				ScrollFrameTemplate_OnMouseWheel(scroll, delta)
+			elseif scroll.GetVerticalScroll and scroll.SetVerticalScroll then
+				local cur = scroll:GetVerticalScroll() or 0
+				local maxScroll = scroll.GetVerticalScrollRange and (scroll:GetVerticalScrollRange() or 0) or 0
+				local nextPos = cur - (delta * 36)
+				if nextPos < 0 then
+					nextPos = 0
+				elseif nextPos > maxScroll then
+					nextPos = maxScroll
+				end
+				scroll:SetVerticalScroll(nextPos)
+			end
+		end)
 		local hl = self.content:CreateTexture(nil, "BACKGROUND")
 		hl:SetAllPoints(hit)
 		hl:SetColorTexture(1, 0.86, 0.45, 0.08)
@@ -1462,47 +1610,28 @@ function ns.Viz:Hit()
 			if f.hl then
 				f.hl:Show()
 			end
-			if not GameTooltip or not f.tipTitle then
-				return
+			local activePart = nil
+			if f.segs and #f.segs > 0 then
+				activePart = HitCursorPart(f)
+				f.activePart = activePart
+				SetRowSegmentFocus(f, activePart)
+				f:SetScript("OnUpdate", HitOnUpdate)
 			end
-			GameTooltip:SetOwner(f, "ANCHOR_RIGHT")
-			GameTooltip:SetText(f.tipTitle, 1, 0.86, 0.45)
-			local lines = f.tipLines
-			if type(lines) == "table" then
-				for i = 1, #lines do
-					local line = lines[i]
-					if line.right ~= nil then
-						GameTooltip:AddDoubleLine(
-							line.left or "",
-							line.right,
-							line.r or 0.93,
-							line.g or 0.90,
-							line.b or 0.78,
-							line.rr or 0.93,
-							line.rg or 0.90,
-							line.rb or 0.78
-						)
-					else
-						GameTooltip:AddLine(line.left or "", line.r or 0.78, line.g or 0.76, line.b or 0.70, true)
-					end
-				end
-			end
-			GameTooltip:Show()
+			ShowHitTooltip(f, activePart)
 		end)
 		hit:SetScript("OnLeave", function(f)
-			if f.hl then
-				f.hl:Hide()
-			end
-			if GameTooltip and GameTooltip:IsOwned(f) then
-				GameTooltip:Hide()
-			end
+			ClearHitHover(f)
 		end)
 		self.hits[#self.hits + 1] = hit
 	end
 	self.hitN = (self.hitN or 0) + 1
 	hit:ClearAllPoints()
+	hit:SetScript("OnUpdate", nil)
 	hit.tipTitle = nil
 	hit.tipLines = nil
+	hit.tipBuilder = nil
+	hit.segs = nil
+	hit.activePart = nil
 	hit.topY = nil
 	hit.botY = nil
 	if hit.hl then
@@ -1510,6 +1639,72 @@ function ns.Viz:Hit()
 	end
 	hit:Show()
 	return hit
+end
+
+function ns.Viz:LegendButton()
+	if not self.legendBar then
+		return nil
+	end
+	self.legendButtons = self.legendButtons or {}
+	local btn = self.legendButtons[(self.legendN or 0) + 1]
+	if not btn then
+		btn = CreateFrame("Button", nil, self.legendBar, "BackdropTemplate")
+		btn:SetBackdrop({
+			bgFile = "Interface\\Buttons\\WHITE8X8",
+			edgeFile = "Interface\\Buttons\\WHITE8X8",
+			edgeSize = 1,
+		})
+		btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+		btn:RegisterForDrag("LeftButton")
+		btn:SetScript("OnDragStart", function()
+			local rf = ns.Replay and ns.Replay.frame
+			if rf then
+				rf:StartMoving()
+			end
+		end)
+		btn:SetScript("OnDragStop", function()
+			local rf = ns.Replay and ns.Replay.frame
+			if rf then
+				rf:StopMovingOrSizing()
+				ns.Replay:SaveWindow()
+			end
+		end)
+		local swatch = btn:CreateTexture(nil, "ARTWORK")
+		swatch:SetTexture("Interface\\Buttons\\WHITE8X8")
+		swatch:SetSize(8, 8)
+		swatch:SetPoint("LEFT", 6, 0)
+		btn.swatch = swatch
+		local label = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		label:SetPoint("LEFT", swatch, "RIGHT", 5, 0)
+		label:SetPoint("RIGHT", -6, 0)
+		label:SetJustifyH("LEFT")
+		label:SetWordWrap(false)
+		btn.label = label
+		btn:SetScript("OnEnter", function(self)
+			if type(self.onEnter) == "function" then
+				self.onEnter(self)
+			end
+		end)
+		btn:SetScript("OnLeave", function(self)
+			if type(self.onLeave) == "function" then
+				self.onLeave(self)
+			end
+		end)
+		btn:SetScript("OnClick", function(self, mouseButton)
+			if type(self.onClick) == "function" then
+				self.onClick(self, mouseButton)
+			end
+		end)
+		self.legendButtons[#self.legendButtons + 1] = btn
+	end
+	self.legendN = (self.legendN or 0) + 1
+	btn:ClearAllPoints()
+	btn.onEnter = nil
+	btn.onLeave = nil
+	btn.onClick = nil
+	btn:SetAlpha(1)
+	btn:Show()
+	return btn
 end
 
 function ns.Viz:Bar()
@@ -1525,6 +1720,7 @@ function ns.Viz:Bar()
 	-- The pie rotates its spokes. The next chart reuses this texture, and a
 	-- leftover angle turns a row bar on its side and lets it paint over the note.
 	bar:SetRotation(0)
+	bar:SetAlpha(1)
 	bar:Show()
 	return bar
 end
@@ -1574,9 +1770,9 @@ function ns.Viz:Empty(text)
 end
 
 function ns.Viz:Width()
-	local width = self.content:GetWidth() or 0
-	if width < 40 and self.scroll then
-		width = self.scroll:GetWidth() or 0
+	local width = self.scroll and (self.scroll:GetWidth() or 0) or 0
+	if width < 40 then
+		width = self.content:GetWidth() or 0
 	end
 	if width > 40 then
 		self.content:SetWidth(width)
@@ -1654,6 +1850,29 @@ local function PlaceScroll(viz, top)
 	viz.scroll:SetPoint("BOTTOMRIGHT", -26, 6)
 end
 
+function ns.Viz:SetLegendHeight(height)
+	if not self.scroll then
+		return
+	end
+	local baseTop = self.scrollBaseTop or 62
+	height = height or 0
+	if self.legendBar then
+		if height > 0 then
+			local width = self:Width()
+			self.legendBar:ClearAllPoints()
+			self.legendBar:SetPoint("TOPLEFT", self.chartHost, "TOPLEFT", 8, -baseTop)
+			self.legendBar:SetSize(width, height)
+			self.legendBar:Show()
+			PlaceScroll(self, baseTop + height + 6)
+		else
+			self.legendBar:Hide()
+			PlaceScroll(self, baseTop)
+		end
+	else
+		PlaceScroll(self, baseTop)
+	end
+end
+
 function ns.Viz:PlaceDisplays(chart)
 	self.displayButtons = self.displayButtons or {}
 	local allowed = chart and chart.displays
@@ -1665,6 +1884,7 @@ function ns.Viz:PlaceDisplays(chart)
 		for i = 1, #self.displayButtons do
 			self.displayButtons[i]:Hide()
 		end
+		self.scrollBaseTop = 62
 		if self.scroll then
 			PlaceScroll(self, 62)
 		end
@@ -1708,6 +1928,7 @@ function ns.Viz:PlaceDisplays(chart)
 	for i = count + 1, #self.displayButtons do
 		self.displayButtons[i]:Hide()
 	end
+	self.scrollBaseTop = 88
 	PlaceScroll(self, 88)
 end
 
@@ -1950,6 +2171,10 @@ function ns.Viz:Attach(replay)
 	note:SetWordWrap(true)
 	note:SetTextColor(0.62, 0.60, 0.54)
 
+	local legendBar = CreateFrame("Frame", nil, host)
+	legendBar:SetFrameLevel(host:GetFrameLevel() + 4)
+	legendBar:Hide()
+
 	local scroll = CreateFrame("ScrollFrame", "ZipperVizScroll", host, "UIPanelScrollFrameTemplate")
 	scroll:SetPoint("TOPLEFT", 8, -62)
 	scroll:SetPoint("BOTTOMRIGHT", -26, 6)
@@ -1968,6 +2193,7 @@ function ns.Viz:Attach(replay)
 	self.charDropdown = charDropdown
 	self.menuRule = rule
 	self.chartHost = host
+	self.legendBar = legendBar
 	self.title = title
 	self.note = note
 	self.scroll = scroll
