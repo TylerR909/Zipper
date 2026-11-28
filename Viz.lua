@@ -1382,12 +1382,134 @@ end
 function ns.Viz:Begin()
 	self.barN = 0
 	self.fontN = 0
+	self.hitN = 0
 	for i = 1, #(self.bars or {}) do
 		self.bars[i]:Hide()
 	end
 	for i = 1, #(self.fonts or {}) do
 		self.fonts[i]:Hide()
 	end
+	for i = 1, #(self.hits or {}) do
+		local hit = self.hits[i]
+		if GameTooltip and GameTooltip:IsOwned(hit) then
+			GameTooltip:Hide()
+		end
+		if hit.hl then
+			hit.hl:Hide()
+		end
+		hit:Hide()
+	end
+end
+
+function ns.Viz:UpdateHits()
+	local hits = self.hits
+	local count = self.hitN or 0
+	if not hits or count == 0 then
+		return
+	end
+	local scroll = self.scroll
+	local offset = scroll and (scroll:GetVerticalScroll() or 0) or 0
+	local viewH = scroll and (scroll:GetHeight() or 0) or 0
+	for i = 1, count do
+		local hit = hits[i]
+		local visible = true
+		if viewH > 0 and hit.topY ~= nil and hit.botY ~= nil then
+			visible = hit.botY > offset and hit.topY < (offset + viewH)
+		end
+		if visible then
+			hit:Show()
+		else
+			if hit.hl then
+				hit.hl:Hide()
+			end
+			if GameTooltip and GameTooltip:IsOwned(hit) then
+				GameTooltip:Hide()
+			end
+			hit:Hide()
+		end
+	end
+end
+
+function ns.Viz:Hit()
+	self.hits = self.hits or {}
+	local hit = self.hits[(self.hitN or 0) + 1]
+	if not hit then
+		hit = CreateFrame("Frame", nil, self.content)
+		hit:EnableMouse(true)
+		hit:RegisterForDrag("LeftButton")
+		hit:SetScript("OnDragStart", function()
+			local rf = ns.Replay and ns.Replay.frame
+			if rf then
+				rf:StartMoving()
+			end
+		end)
+		hit:SetScript("OnDragStop", function()
+			local rf = ns.Replay and ns.Replay.frame
+			if rf then
+				rf:StopMovingOrSizing()
+				ns.Replay:SaveWindow()
+			end
+		end)
+		local hl = self.content:CreateTexture(nil, "BACKGROUND")
+		hl:SetAllPoints(hit)
+		hl:SetColorTexture(1, 0.86, 0.45, 0.08)
+		hl:Hide()
+		hit.hl = hl
+		hit:SetScript("OnEnter", function(f)
+			if ns.Viz.scroll and not ns.Viz.scroll:IsMouseOver() then
+				return
+			end
+			if f.hl then
+				f.hl:Show()
+			end
+			if not GameTooltip or not f.tipTitle then
+				return
+			end
+			GameTooltip:SetOwner(f, "ANCHOR_RIGHT")
+			GameTooltip:SetText(f.tipTitle, 1, 0.86, 0.45)
+			local lines = f.tipLines
+			if type(lines) == "table" then
+				for i = 1, #lines do
+					local line = lines[i]
+					if line.right ~= nil then
+						GameTooltip:AddDoubleLine(
+							line.left or "",
+							line.right,
+							line.r or 0.93,
+							line.g or 0.90,
+							line.b or 0.78,
+							line.rr or 0.93,
+							line.rg or 0.90,
+							line.rb or 0.78
+						)
+					else
+						GameTooltip:AddLine(line.left or "", line.r or 0.78, line.g or 0.76, line.b or 0.70, true)
+					end
+				end
+			end
+			GameTooltip:Show()
+		end)
+		hit:SetScript("OnLeave", function(f)
+			if f.hl then
+				f.hl:Hide()
+			end
+			if GameTooltip and GameTooltip:IsOwned(f) then
+				GameTooltip:Hide()
+			end
+		end)
+		self.hits[#self.hits + 1] = hit
+	end
+	self.hitN = (self.hitN or 0) + 1
+	hit:ClearAllPoints()
+	hit.tipTitle = nil
+	hit.tipLines = nil
+	hit.topY = nil
+	hit.botY = nil
+	if hit.hl then
+		hit.hl:Hide()
+	end
+	hit:Show()
+	return hit
 end
 
 function ns.Viz:Bar()
@@ -1504,6 +1626,7 @@ function ns.Viz:Draw()
 		return
 	end
 	display.Draw(self, model)
+	self:UpdateHits()
 	self:StyleTabs()
 end
 
@@ -1830,6 +1953,12 @@ function ns.Viz:Attach(replay)
 	local scroll = CreateFrame("ScrollFrame", "ZipperVizScroll", host, "UIPanelScrollFrameTemplate")
 	scroll:SetPoint("TOPLEFT", 8, -62)
 	scroll:SetPoint("BOTTOMRIGHT", -26, 6)
+	if scroll.SetClipsChildren then
+		scroll:SetClipsChildren(true)
+	end
+	scroll:HookScript("OnVerticalScroll", function()
+		ns.Viz:UpdateHits()
+	end)
 	local content = CreateFrame("Frame", nil, scroll)
 	content:SetSize(240, 40)
 	scroll:SetScrollChild(content)

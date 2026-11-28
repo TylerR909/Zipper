@@ -8,7 +8,8 @@ local L = ns.L
 -- Pie and meters read slices, or rows when slices is absent. A chart can list
 -- both and keep one Build.
 --   columns  { rows = { label, kills, turnins, r, g, b }, footer }
---   groups   same rows as columns. Kill bars and turn-in bars use separate scales.
+--   groups   parts, when the model has them (one shared normalized axis).
+--            Otherwise kills and turn-ins on separate scales.
 --   stacks   { rows, parts = { key, text, r, g, b }, footer, clock }
 --   share    parts, when the model has them. Otherwise grouped and solo.
 --            clock formats stacks and that share as hours.
@@ -376,6 +377,207 @@ local function DrawGroups(viz, rows, footer)
 	DrawFoot(viz, footer, y)
 end
 
+-- Rounded share percents that sum to 100 across non-zero parts, matching
+-- the on-chart share columns and row tooltips.
+local function PartPercents(row, parts, total)
+	local pcts = {}
+	local nParts = #parts
+	if total <= 0 then
+		for p = 1, nParts do
+			pcts[p] = 0
+		end
+		return pcts
+	end
+	local lastPart = 0
+	for p = 1, nParts do
+		if (row[parts[p].key] or 0) > 0 then
+			lastPart = p
+		end
+	end
+	local used = 0
+	for p = 1, nParts do
+		local value = row[parts[p].key] or 0
+		if value > 0 then
+			local pct
+			if p == lastPart then
+				pct = math.max(0, 100 - used)
+			else
+				pct = math.floor((value / total) * 100 + 0.5)
+				if used + pct > 100 then
+					pct = 100 - used
+				end
+				used = used + pct
+			end
+			pcts[p] = pct
+		else
+			pcts[p] = 0
+		end
+	end
+	return pcts
+end
+
+-- Grouped horizontal bars for multi-part models (e.g. XP sources). Every part
+-- shares one baseline and one normalized scale across the selection.
+local function DrawPartGroups(viz, rows, parts, footer, clock)
+	if #rows == 0 or #parts == 0 then
+		viz:Empty()
+		return
+	end
+	local nParts = #parts
+	local function amount(value)
+		if clock then
+			return ns.Viz:Clock(value)
+		end
+		return ns.Viz:Comma(value)
+	end
+	local maxValue = 0
+	for i = 1, #rows do
+		local row = rows[i]
+		for p = 1, nParts do
+			local value = row[parts[p].key] or 0
+			if value > maxValue then
+				maxValue = value
+			end
+		end
+	end
+	local axis = maxValue > 0 and maxValue or 1
+	local width = viz:Width()
+	local probe = viz:Font()
+	local labelW = 0
+	for i = 1, #rows do
+		probe:SetText(rows[i].label or "")
+		local w = math.ceil(probe:GetStringWidth() or 0)
+		if w > labelW then
+			labelW = w
+		end
+	end
+	probe:SetText(amount(maxValue))
+	local numW = math.ceil(probe:GetStringWidth() or 0) + 4
+	probe:Hide()
+	if labelW < 36 then
+		labelW = 36
+	end
+	labelW = labelW + 6
+	if numW < 36 then
+		numW = 36
+	end
+	local gap = 6
+	local barMax = width - labelW - numW - gap
+	if barMax < 24 then
+		local shrink = math.min(24 - barMax, math.max(0, labelW - 24))
+		labelW = labelW - shrink
+		barMax = width - labelW - numW - gap
+	end
+	if barMax < 24 then
+		local shrink = math.min(24 - barMax, math.max(0, numW - 24))
+		numW = numW - shrink
+		barMax = width - labelW - numW - gap
+	end
+	if barMax < 0 then
+		barMax = 0
+	end
+	local y = 2
+	local x = 0
+	for p = 1, nParts do
+		local part = parts[p]
+		local text = L[part.text]
+		local w = (#text * 6) + 18
+		if x > 0 and x + w > width then
+			y = y + 14
+			x = 0
+		end
+		local swatch = viz:Bar()
+		swatch:SetPoint("TOPLEFT", x, -(y + 2))
+		swatch:SetSize(8, 8)
+		swatch:SetVertexColor(part.r, part.g, part.b, 1)
+		local font = viz:Font()
+		font:SetPoint("TOPLEFT", x + 10, -y)
+		font:SetWidth(w - 10)
+		font:SetTextColor(part.r, part.g, part.b)
+		font:SetText(text)
+		x = x + w
+	end
+	y = y + 18
+	for i = 1, #rows do
+		local row = rows[i]
+		if i > 1 then
+			local sep = viz:Bar()
+			sep:SetPoint("TOPLEFT", 0, -(y - 2))
+			sep:SetSize(width, 1)
+			sep:SetVertexColor(0.35, 0.32, 0.26, 0.35)
+			y = y + 3
+		end
+		local groupTop = y
+		local name = viz:Font()
+		name:SetPoint("TOPLEFT", 0, -y)
+		name:SetWidth(labelW - 4)
+		name:SetTextColor(0.93, 0.90, 0.78)
+		name:SetText(row.label)
+		local total = 0
+		for p = 1, nParts do
+			total = total + (row[parts[p].key] or 0)
+		end
+		local pcts = PartPercents(row, parts, total)
+		local tipLines = {}
+		for p = 1, nParts do
+			local part = parts[p]
+			local value = row[part.key] or 0
+			if value > 0 and barMax > 0 then
+				local bar = viz:Bar()
+				local w = math.floor((value / axis) * barMax + 0.5)
+				if w < 2 then
+					w = math.min(2, barMax)
+				end
+				bar:SetPoint("TOPLEFT", labelW, -(y + 2))
+				bar:SetSize(w, 8)
+				bar:SetVertexColor(part.r, part.g, part.b, 1)
+			end
+			local num = viz:Font()
+			num:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", labelW + barMax + gap + numW, -y)
+			num:SetWidth(numW)
+			num:SetJustifyH("RIGHT")
+			if value > 0 then
+				num:SetTextColor(0.93, 0.90, 0.78)
+			else
+				num:SetTextColor(0.45, 0.43, 0.38)
+			end
+			num:SetText(amount(value))
+			local rightText = amount(value)
+			if total > 0 then
+				rightText = string.format("%s (%d%%)", rightText, pcts[p])
+			end
+			tipLines[#tipLines + 1] = {
+				left = L[part.text],
+				right = rightText,
+				r = part.r,
+				g = part.g,
+				b = part.b,
+			}
+			y = y + 13
+		end
+		if total > 0 then
+			tipLines[#tipLines + 1] = {
+				left = L["Total"],
+				right = amount(total),
+				r = 0.78,
+				g = 0.76,
+				b = 0.70,
+			}
+		end
+		local hit = viz:Hit()
+		local hitTop = groupTop - 1
+		local hitH = (y - groupTop) + 1
+		hit:SetPoint("TOPLEFT", 0, -hitTop)
+		hit:SetSize(width, hitH)
+		hit.topY = hitTop
+		hit.botY = hitTop + hitH
+		hit.tipTitle = row.label
+		hit.tipLines = tipLines
+		y = y + 4
+	end
+	DrawFoot(viz, footer, y)
+end
+
 -- One horizontal bar per row. Segments share a count, so they share one axis.
 -- Absolute: the longest row fills the track. Share: every row fills the track,
 -- and the split is that row alone. clock formats the numbers as hours.
@@ -527,6 +729,7 @@ local function DrawStacks(viz, rows, parts, footer, share, clock, percent)
 				end
 			end
 		end
+		local pcts = PartPercents(row, parts, total)
 		if legend then
 			local num = viz:Font()
 			num:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", right0 + totalW, -y)
@@ -539,15 +742,6 @@ local function DrawStacks(viz, rows, parts, footer, share, clock, percent)
 			end
 			num:SetText(amount(total))
 		else
-			local pctUsed = 0
-			local lastPart = 0
-			if share and percent and total > 0 then
-				for p = 1, nParts do
-					if (row[parts[p].key] or 0) > 0 then
-						lastPart = p
-					end
-				end
-			end
 			for p = 1, nParts do
 				local value = row[parts[p].key] or 0
 				local num = viz:Font()
@@ -560,26 +754,45 @@ local function DrawStacks(viz, rows, parts, footer, share, clock, percent)
 					num:SetTextColor(0.45, 0.43, 0.38)
 				end
 				if share and percent then
-					if total > 0 and value > 0 then
-						local pct
-						if p == lastPart then
-							pct = math.max(0, 100 - pctUsed)
-						else
-							pct = math.floor((value / total) * 100 + 0.5)
-							if pctUsed + pct > 100 then
-								pct = 100 - pctUsed
-							end
-							pctUsed = pctUsed + pct
-						end
-						num:SetText(string.format("%d%%", pct))
-					else
-						num:SetText("0%")
-					end
+					num:SetText(string.format("%d%%", pcts[p]))
 				else
 					num:SetText(amount(value))
 				end
 			end
 		end
+		local tipLines = {}
+		for p = 1, nParts do
+			local part = parts[p]
+			local value = row[part.key] or 0
+			local rightText = amount(value)
+			if total > 0 then
+				rightText = string.format("%s (%d%%)", rightText, pcts[p])
+			end
+			tipLines[#tipLines + 1] = {
+				left = L[part.text],
+				right = rightText,
+				r = part.r,
+				g = part.g,
+				b = part.b,
+			}
+		end
+		if total > 0 then
+			tipLines[#tipLines + 1] = {
+				left = L["Total"],
+				right = amount(total),
+				r = 0.78,
+				g = 0.76,
+				b = 0.70,
+			}
+		end
+		local hit = viz:Hit()
+		local hitTop = y - 1
+		hit:SetPoint("TOPLEFT", 0, -hitTop)
+		hit:SetSize(width, 16)
+		hit.topY = hitTop
+		hit.botY = hitTop + 16
+		hit.tipTitle = row.label
+		hit.tipLines = tipLines
 		y = y + 18
 	end
 	DrawFoot(viz, footer, y)
@@ -685,7 +898,8 @@ local function DrawZones(viz, zones, footer)
 	DrawFoot(viz, footer, y)
 end
 
--- Population pyramid: solo left, grouped right, one shared axis.
+-- Population pyramid: left-aligned row labels, solo left and grouped right
+-- meeting at a shared center spine, normalized to the selection's max.
 local function DrawPyramid(viz, rows, footer)
 	if #rows == 0 then
 		viz:Empty()
@@ -702,9 +916,8 @@ local function DrawPyramid(viz, rows, footer)
 			maxValue = grouped
 		end
 	end
-	local axis = Axis(maxValue)
+	local axis = maxValue > 0 and maxValue or 1
 	local width = viz:Width()
-	-- The center column is the level text. A fixed width leaves a hole around it.
 	local probe = viz:Font()
 	local labelW = 0
 	for i = 1, #rows do
@@ -714,84 +927,151 @@ local function DrawPyramid(viz, rows, footer)
 			labelW = w
 		end
 	end
+	probe:SetText(ns.Viz:Comma(maxValue))
+	local numW = math.ceil(probe:GetStringWidth() or 0) + 4
 	probe:Hide()
 	if labelW < 24 then
 		labelW = 24
 	end
-	labelW = labelW + 2
-	local numW = 40
-	local gap = 2
-	local wingMax = math.floor((width - labelW - (2 * numW) - (2 * gap)) / 2)
-	if wingMax < 8 then
-		wingMax = 8
+	labelW = labelW + 6
+	if numW < 28 then
+		numW = 28
 	end
-	local labelLeft = numW + wingMax + gap
-	local rightBarLeft = labelLeft + labelW + gap
-	local rightNumLeft = rightBarLeft + wingMax + gap
+	local leftNumLeft = labelW + 2
+	local numGap = 6
+	local spineW = 1
+	local spineGap = 2
+	local function computeWing()
+		return math.floor((width - leftNumLeft - (2 * numW) - (2 * numGap) - spineW - (2 * spineGap)) / 2)
+	end
+	local wingMax = computeWing()
+	if wingMax < 12 then
+		local need = (12 - wingMax) * 2
+		local shrinkLabel = math.min(need, math.max(0, labelW - 20))
+		labelW = labelW - shrinkLabel
+		leftNumLeft = labelW + 2
+		wingMax = computeWing()
+	end
+	if wingMax < 12 then
+		local needEach = 12 - wingMax
+		local shrinkNum = math.min(needEach, math.max(0, numW - 20))
+		numW = numW - shrinkNum
+		wingMax = computeWing()
+	end
+	if wingMax < 0 then
+		wingMax = 0
+	end
+	local leftWingLeft = leftNumLeft + numW + numGap
+	local spineX = leftWingLeft + wingMax + spineGap
+	local rightWingLeft = spineX + spineW + spineGap
+	local rightNumLeft = rightWingLeft + wingMax + numGap
 	local y = 2
+	local legW = wingMax + numW
 	local soloLeg = viz:Font()
-	soloLeg:SetPoint("TOPLEFT", 0, -y)
-	soloLeg:SetWidth(math.floor(width / 2) - 4)
-	soloLeg:SetJustifyH("LEFT")
+	soloLeg:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", spineX - spineGap, -y)
+	soloLeg:SetWidth(legW)
+	soloLeg:SetJustifyH("RIGHT")
 	soloLeg:SetTextColor(SOLO_R, SOLO_G, SOLO_B)
 	soloLeg:SetText(L["Solo"])
 	local groupLeg = viz:Font()
-	groupLeg:SetPoint("TOPRIGHT", 0, -y)
-	groupLeg:SetWidth(math.floor(width / 2) - 4)
-	groupLeg:SetJustifyH("RIGHT")
+	groupLeg:SetPoint("TOPLEFT", rightWingLeft, -y)
+	groupLeg:SetWidth(legW)
+	groupLeg:SetJustifyH("LEFT")
 	groupLeg:SetTextColor(GROUP_R, GROUP_G, GROUP_B)
 	groupLeg:SetText(L["Grouped"])
 	y = y + 16
+	local rowsTop = y
+	local spine = viz:Bar()
+	spine:SetPoint("TOPLEFT", spineX, -(rowsTop - 2))
+	spine:SetSize(spineW, (#rows * 18) + 2)
+	spine:SetVertexColor(0.45, 0.42, 0.36, 0.55)
 	for i = 1, #rows do
 		local row = rows[i]
 		local solo = row.solo or 0
 		local grouped = row.grouped or 0
+		local total = solo + grouped
 		local name = viz:Font()
-		name:SetPoint("TOPLEFT", labelLeft, -y)
-		name:SetWidth(labelW)
-		name:SetJustifyH("CENTER")
-		name:SetTextColor(0.93, 0.90, 0.78)
+		name:SetPoint("TOPLEFT", 0, -y)
+		name:SetWidth(labelW - 4)
+		name:SetJustifyH("LEFT")
+		name:SetTextColor(0.78, 0.76, 0.70)
 		name:SetText(row.label)
-		if solo > 0 and axis > 0 then
-			local w = math.floor((solo / axis) * wingMax + 0.5)
-			if w < 2 then
-				w = 2
-			end
-			local bar = viz:Bar()
-			bar:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", labelLeft - gap, -(y + 3))
-			bar:SetSize(w, 8)
-			bar:SetVertexColor(SOLO_R, SOLO_G, SOLO_B, 1)
-		end
 		local soloNum = viz:Font()
-		soloNum:SetPoint("TOPLEFT", 0, -y)
+		soloNum:SetPoint("TOPLEFT", leftNumLeft, -y)
 		soloNum:SetWidth(numW)
 		soloNum:SetJustifyH("RIGHT")
 		if solo > 0 then
 			soloNum:SetTextColor(0.93, 0.90, 0.78)
+			if wingMax > 0 then
+				local w = math.floor((solo / axis) * wingMax + 0.5)
+				if w < 2 then
+					w = math.min(2, wingMax)
+				end
+				local bar = viz:Bar()
+				bar:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", spineX - spineGap, -(y + 2))
+				bar:SetSize(w, 10)
+				bar:SetVertexColor(SOLO_R, SOLO_G, SOLO_B, 1)
+			end
 		else
 			soloNum:SetTextColor(0.45, 0.43, 0.38)
 		end
 		soloNum:SetText(ns.Viz:Comma(solo))
-		if grouped > 0 and axis > 0 then
-			local w = math.floor((grouped / axis) * wingMax + 0.5)
-			if w < 2 then
-				w = 2
-			end
-			local bar = viz:Bar()
-			bar:SetPoint("TOPLEFT", rightBarLeft, -(y + 3))
-			bar:SetSize(w, 8)
-			bar:SetVertexColor(GROUP_R, GROUP_G, GROUP_B, 1)
-		end
 		local groupNum = viz:Font()
 		groupNum:SetPoint("TOPLEFT", rightNumLeft, -y)
 		groupNum:SetWidth(numW)
 		groupNum:SetJustifyH("LEFT")
 		if grouped > 0 then
 			groupNum:SetTextColor(0.93, 0.90, 0.78)
+			if wingMax > 0 then
+				local w = math.floor((grouped / axis) * wingMax + 0.5)
+				if w < 2 then
+					w = math.min(2, wingMax)
+				end
+				local bar = viz:Bar()
+				bar:SetPoint("TOPLEFT", rightWingLeft, -(y + 2))
+				bar:SetSize(w, 10)
+				bar:SetVertexColor(GROUP_R, GROUP_G, GROUP_B, 1)
+			end
 		else
 			groupNum:SetTextColor(0.45, 0.43, 0.38)
 		end
 		groupNum:SetText(ns.Viz:Comma(grouped))
+		local soloRight = ns.Viz:Comma(solo)
+		local groupRight = ns.Viz:Comma(grouped)
+		if total > 0 then
+			local soloPct = math.floor((solo / total) * 100 + 0.5)
+			if solo > 0 and grouped > 0 then
+				if soloPct < 1 then
+					soloPct = 1
+				elseif soloPct > 99 then
+					soloPct = 99
+				end
+			end
+			local groupPct = 100 - soloPct
+			soloRight = string.format("%s (%d%%)", soloRight, soloPct)
+			groupRight = string.format("%s (%d%%)", groupRight, groupPct)
+		end
+		local tipLines = {
+			{ left = L["Solo"], right = soloRight, r = SOLO_R, g = SOLO_G, b = SOLO_B },
+			{ left = L["Grouped"], right = groupRight, r = GROUP_R, g = GROUP_G, b = GROUP_B },
+		}
+		if total > 0 then
+			tipLines[#tipLines + 1] = {
+				left = L["Total"],
+				right = ns.Viz:Comma(total),
+				r = 0.78,
+				g = 0.76,
+				b = 0.70,
+			}
+		end
+		local hit = viz:Hit()
+		local hitTop = y - 1
+		hit:SetPoint("TOPLEFT", 0, -hitTop)
+		hit:SetSize(width, 16)
+		hit.topY = hitTop
+		hit.botY = hitTop + 16
+		hit.tipTitle = row.label
+		hit.tipLines = tipLines
 		y = y + 18
 	end
 	DrawFoot(viz, footer, y)
@@ -935,8 +1215,14 @@ ns.Viz:RegisterDisplay("columns", {
 ns.Viz:RegisterDisplay("groups", {
 	label = L["Grouped bars"],
 	Draw = function(viz, model)
-		local rows, foot = modelRows(model)
-		DrawGroups(viz, rows, foot)
+		model = model or {}
+		local parts = model.parts
+		if type(parts) == "table" and #parts > 0 then
+			DrawPartGroups(viz, model.rows or {}, parts, model.footer, model.clock and true or false)
+		else
+			local rows, foot = modelRows(model)
+			DrawGroups(viz, rows, foot)
+		end
 	end,
 })
 

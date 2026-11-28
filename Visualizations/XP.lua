@@ -12,7 +12,7 @@ ns.Viz:Register({
 	title = L["XP by level"],
 	note = L["Share of XP from kills, dungeons, quests, and other sources."],
 	display = "share",
-	displays = { "share", "stacks" },
+	displays = { "share", "stacks", "groups" },
 	Build = function(summary)
 		local levels = summary.levels or {}
 		local rows = {}
