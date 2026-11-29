@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0
+
+### Added
+
+- XP Sources tracking and chart: records per-level XP from kills, dungeons, quests, and other sources, viewable as share, stacked, or grouped bars.
+
+### Changed
+
+- Share and stacked bar charts pin their legend above the chart with hover reveal and series isolation, and pyramid charts use a tighter layout.
+- Clearer, more consistent wording across settings, chart titles, replay status text, tooltips, and `/zipper` help.
+
+### Fixed
+
+- Charts and recaps no longer update while closed or keep unpacked session history pinned in memory, and moving around with Charts open stays smooth by skipping hidden map work and caching closed-session level marks.
+
 ## 1.0.0
 
 First full release for Warcraft Forever.
