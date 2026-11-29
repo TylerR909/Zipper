@@ -576,7 +576,7 @@ function ns.Replay:BreakTimes(sessions)
 	local times = {}
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:Track(session)
+		local track = ns.DB:ReadTrack(session)
 		for i = 1, #(track.ek or {}) do
 			if self:BreaksPath(track.ek[i], track.ea and track.ea[i]) then
 				times[#times + 1] = session.s + (track.et[i] or 0)
@@ -1175,7 +1175,7 @@ function ns.Replay:PlayheadStance()
 	local active = {}
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:Track(session)
+		local track = ns.DB:ReadTrack(session)
 		for i = 1, #(track.ek or {}) do
 			local at = session.s + (track.et[i] or 0)
 			if at > when then
@@ -2312,20 +2312,31 @@ function ns.Replay:StatsKey(sessions)
 		local session = sessions[i]
 		local pts, evs = ns.DB:TrackCounts(session)
 		local seen = session.seen or 0
+		local ptsKey = pts
+		local xpSum = 0
 		if session == current then
 			hasLive = true
 			seen = math.floor(seen / 10)
+			ptsKey = ""
+			if type(session.xpBy) == "table" then
+				for _, row in pairs(session.xpBy) do
+					if type(row) == "table" then
+						xpSum = xpSum + (row[1] or 0) + (row[2] or 0) + (row[3] or 0) + (row[4] or 0)
+					end
+				end
+			end
 		end
 		parts[#parts + 1] = string.format(
-			"%s.%s.%s.%s.%s.%s.%s.%s",
+			"%s.%s.%s.%s.%s.%s.%s.%s.%s",
 			session.id or i,
 			seen,
 			session.kills or 0,
 			session.quests or 0,
 			session.el or 0,
 			session.ex or 0,
-			pts,
-			evs
+			ptsKey,
+			evs,
+			xpSum
 		)
 	end
 	local t1Key = self.t1 or ""
@@ -2737,6 +2748,10 @@ function ns.Replay:UpdateReadout()
 		self.scopeText:SetText(self:ScopeCaption())
 	end
 	local sessions = self.sessions or {}
+	if self.pane == "charts" then
+		self:UpdateRecap(sessions)
+		return
+	end
 	if not self.t0 or not self.t1 then
 		self.timeText:SetText(L["No path recorded yet. Move around to start recording."])
 		if self.timeMissing then
@@ -3041,7 +3056,7 @@ function ns.Replay:CollectChapters(sessions)
 	end
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:Track(session)
+		local track = ns.DB:ReadTrack(session)
 		for i = 1, #(track.ek or {}) do
 			local kind = track.ek[i]
 			local extra = track.ea and track.ea[i]
@@ -3960,7 +3975,12 @@ function ns.Replay:OnDataChanged()
 		return
 	end
 	self:ReloadView()
-	self:Redraw()
+	if mapShown then
+		self:Redraw()
+	else
+		self.dirty = false
+		self.lastRedraw = GetTime()
+	end
 end
 
 function ns.Replay:SetMode(mode, index, alreadyRemembered)
@@ -4964,7 +4984,12 @@ function ns.Replay:OnUpdate(_, elapsed)
 	end
 	if self.dirty and (GetTime() - (self.lastRedraw or 0)) >= 0.5 then
 		self:ReloadView()
-		self:Redraw()
+		if WorldMapFrame and WorldMapFrame:IsShown() then
+			self:Redraw()
+		else
+			self.dirty = false
+			self.lastRedraw = GetTime()
+		end
 	end
 	if self.playing and self.t0 then
 		self:ExtendLiveT1()
@@ -5221,7 +5246,11 @@ function ns.Replay:SetExpanded(open)
 		self:ApplyResizeBounds()
 		self:ShowChrome(true)
 	end
-	self:UpdateRecap(self.sessions)
+	if self.pane == "charts" then
+		self:UpdateRecap(self.sessions)
+	else
+		self:UpdateReadout()
+	end
 end
 
 function ns.Replay:PlaceChartsButton()

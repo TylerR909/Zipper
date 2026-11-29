@@ -81,6 +81,8 @@ local function Dings(journey)
 	return SortDings(list)
 end
 
+local levelMarkCache = setmetatable({}, { __mode = "k" })
+
 -- Level-up rows are the usual source. A LEVEL event covers a journey whose
 -- ding list was missing, without a second chart pass.
 local function LevelMarks(sessions, dings, journey)
@@ -89,21 +91,36 @@ local function LevelMarks(sessions, dings, journey)
 		seen[dings[i].t .. ":" .. dings[i].lv] = true
 	end
 	local Kind = ns.Kind
+	local live = ns.DB.session
 	for s = 1, #sessions do
 		local session = sessions[s]
-		ns.DB:EachEvent(journey, session, function(offset, kind, _, _, _, extra)
-			if kind == Kind.LEVEL then
-				local level = extra
-				local when = session.s + (offset or 0)
-				if type(level) == "number" and level > 0 then
-					local key = when .. ":" .. level
-					if not seen[key] then
-						seen[key] = true
-						dings[#dings + 1] = { t = when, lv = level }
+		local _, evs = ns.DB:TrackCounts(session, journey)
+		if evs > 0 then
+			local marks
+			local cacheable = session ~= live
+			local cached = cacheable and levelMarkCache[session]
+			if cached and cached.evs == evs then
+				marks = cached.marks
+			else
+				marks = {}
+				ns.DB:EachEvent(journey, session, function(offset, kind, _, _, _, extra)
+					if kind == Kind.LEVEL and type(extra) == "number" and extra > 0 then
+						marks[#marks + 1] = { t = session.s + (offset or 0), lv = extra }
 					end
+				end)
+				if cacheable then
+					levelMarkCache[session] = { evs = evs, marks = marks }
 				end
 			end
-		end)
+			for i = 1, #marks do
+				local mark = marks[i]
+				local key = mark.t .. ":" .. mark.lv
+				if not seen[key] then
+					seen[key] = true
+					dings[#dings + 1] = { t = mark.t, lv = mark.lv }
+				end
+			end
+		end
 	end
 	return SortDings(dings)
 end
