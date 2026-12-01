@@ -22,6 +22,12 @@ jobs:
             F="$f" luajit -e 'assert(loadfile(os.getenv("F")))' || status=1
           done < <(git ls-files -z '*.lua')
           exit $status
+      - name: No read-path DB:Track calls
+        run: |
+          if grep -rn ":Track(" Replay.lua Viz.lua Social.lua Config.lua Map.lua MapUtilsShim.lua Zipper.lua Activities Visualizations; then
+            echo "DB:Track pins unpacked history in RAM until logout. Use ReadTrack, ReadEvents, EachEvent, TrackCounts, LoadedTrack, or SessionPointAt instead."
+            exit 1
+          fi
       - name: TOC files
         run: |
           status=0

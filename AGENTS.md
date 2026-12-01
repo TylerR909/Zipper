@@ -10,6 +10,31 @@ The client loads one folder: `_forever_/Interface/AddOns/Zipper`. That directory
 
 Do one task at a time in the loaded addon folder. A new session in that folder is fine. A batch of worktrees is not a way to try several changes in game.
 
+## Performance and memory (top priority)
+
+Real saves hold 40+ sessions, 125k+ path points, 16k+ events, and 150+ companions (`~1 MB` packed `Z3:` strings). Unpacking that history into Lua 5.1 tables creates ~750k+ array slots and spikes addon RAM past 100 MB with multi-second GC hitches. Treat memory and allocation churn as first-class constraints on every change in every worktree.
+
+- **`DB:Track` is write-only for the live session.** It unpacks a `Z3:` string into 12 Lua arrays and pins them on `host.tracks` until logout. Never call `DB:Track` from any read path (map redraw, markers, playhead, chapters, tooltips, recaps, charts, stats, searches, or prunes). Only live writers (`DB.lua` mutations and `GPS:Start`) may call it. If a rare repair (`CloseInstance`, `WriteJoinMarker`, `DropIdleMarkers`) must mutate a closed packed session, `PackTrack` it back immediately.
+- **Pick the narrowest reader; never unpack or duplicate whole tables for a narrow question:**
+  - Point/event counts only → `DB:TrackCounts` (cached header, zero alloc).
+  - Already-unpacked live track → `DB:LoadedTrack`.
+  - Events only → `DB:EachEvent` or `DB:ReadEvents` (never builds the 6 point arrays).
+  - Single timestamp / playhead lookup → `DB:SessionPointAt` (skip out-of-range sessions via `session.s` / `SessionStop` first).
+  - Full point walk → `DB:ReadTrack`, only after filtering sessions by time window first, never on hot ticks, and never twice on the same session in one call (share a local transient table inside the function if multiple passes are needed).
+- **Hot paths must be O(1) in history size.** GPS samples every 2s (`TRAVEL_SECONDS = 2`); `OnUpdate`, `UNIT_AURA`, `PARTY_KILL`, `UNIT_DISTANCE_CHECK_UPDATE`, and unit tooltips fire constantly in combat and groups:
+  - A live GPS sample must only extend the tip (`ExtendLiveTip` / `NoteLiveClock`) — never trigger full `ReloadView`, `CollectPath`, `DrawMarkers`, `CollectChapters`, `CollectStats`, or `Viz:Summarize` over history.
+  - Unit tooltips (`CompanyByGuid`) must scan only sessions overlapping that single `guid`'s spans, never the full `journey.with` roster.
+  - Roster/distance prunes (`PruneIdleCompany(true)`) must not re-decode previously verified closed spans.
+  - Before adding any loop over `sessions` or `journey.with`, verify whether `GPS:Tick`, `OnDataChanged`, `OnUpdate`, `Social`, or tooltip hooks can reach it. If yes, it must touch only the live session or O(1) cached data.
+- **Keep cache keys stable and closed-session caches isolated:**
+  - Never put `Now()`, raw `session.seen`, or the live session's point count (`#track.t`) in a cache key (`StatsKey`, `ChapterKey`, `ListStamp`, `CompanyCacheKey`, `Viz` keys). Floor live `seen` or omit live point counts.
+  - Closed sessions are immutable. Cache their derived summaries (stats, chapters, breaks, instance doors, stance events, `Viz` pieces) in weak-keyed (`__mode = "k"`) tables keyed by `session` and validated by `TrackCounts`. Scope group fingerprints to spans overlapping that session so joining/leaving a party today never invalidates weeks of cached history.
+- **No per-byte tables, no unbounded UI pools, and no pack-on-hide:**
+  - Never allocate 1-entry-per-byte/char tables or copy large strings/arrays in loops; reuse module-level scratch buffers with chunked `string.char(unpack(...))` (see `Decode64`/`Encode64Bytes`).
+  - Pool and reuse frames, textures, lines, fontstrings, and path buffers; nil stale buffer tails past `n`. Enforce hard caps (`LINE_CAP`, `MARKER_CAP`, `KILL_CAP`) on every pass, including the last fallback pass.
+  - Never call `PackTrack` on map hide, GPS tick, or `OnDataChanged` (pack-on-hide + unpack-on-show causes multi-second hitches). Pack on logout `Flush` only.
+  - In `Viz`, compute new metrics once in `Viz:Summarize`; chart `Build` functions only read the summary and never touch tracks.
+
 ## Use the wow-api MCP
 
 Before you name, add, or remove a WoW API, event, or widget, look it up with the `wow-api` server. The project file is the repo-root `.mcp.json`. Claude Code and Grok read it. Codex does not, and Grok does not read `.codex/config.toml`. Do not add a `.grok/`, `.codex/`, or `.cursor/` copy of this server.
@@ -54,5 +79,9 @@ Bugs and feature requests use the GitHub issue forms in `.github/ISSUE_TEMPLATE/
 ## Check
 
 `luajit -e 'assert(loadfile("File.lua"))'` syntax-checks a file. `Enums.lua` and `DB.lua` load under luajit as `loadfile(path)("Zipper", ns)` if `GetServerTime` is stubbed. Do not add a framework for a one-off check.
+
+Before calling any change to `DB.lua`, `Replay.lua`, `Viz.lua`, `GPS.lua`, `Social.lua`, `Activities/`, or `Visualizations/` done:
+- Run `grep -rn ":Track(" *.lua Activities/*.lua Visualizations/*.lua` and confirm zero read paths call `DB:Track`.
+- Check that no new loop unpacks packed history on a GPS tick, `OnDataChanged`, `OnUpdate`, roster change, or tooltip hover, and measure transient allocation under `luajit` with `collectgarbage("stop")` when changing track/company/chart code.
 
 If the check depends on a client API, use the wow-api server with flavor `forever` before you call the check done.
