@@ -120,36 +120,46 @@ local function Bounds(sessions)
 	return t0, t1, points
 end
 
-local function Locate(sessions, epoch)
-	local leftS, leftI
+local function SessionSpan(session)
+	if type(session) ~= "table" or type(session.s) ~= "number" then
+		return nil
+	end
+	local startAt = session.s
+	local endAt = ns.DB:SessionStop(session) or startAt
+	if endAt < startAt then
+		endAt = startAt
+	end
+	return startAt, endAt
+end
+
+-- Locate the sample(s) bracketing `epoch` across `sessions` without pinning packed tracks.
+-- Returns map1, x1, y1, t1, map2, x2, y2, t2, prevMap, prevX, prevY, prevT.
+local function LocatePoint(sessions, epoch)
+	local leftS
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:Track(session)
-		local n = #track.t
-		if n > 0 then
-			local first = session.s + track.t[1]
-			local last = session.s + track.t[n]
-			if epoch <= first then
-				return s, 1, s, 1
-			end
-			if epoch <= last then
-				local lo, hi = 1, n
-				while lo < hi do
-					local mid = math.floor((lo + hi + 1) / 2)
-					if session.s + track.t[mid] <= epoch then
-						lo = mid
-					else
-						hi = mid - 1
-					end
+		local startAt, endAt = SessionSpan(session)
+		if startAt then
+			if epoch <= endAt then
+				local status, m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt = ns.DB:SessionPointAt(session, epoch)
+				if status == "before" or status == "inside" then
+					return m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt
+				elseif status == "after" then
+					leftS = s
 				end
-				local nextI = math.min(lo + 1, n)
-				return s, lo, s, nextI
+			else
+				leftS = s
 			end
-			leftS, leftI = s, n
 		end
 	end
-	if leftS then
-		return leftS, leftI, leftS, leftI
+	if not leftS then
+		return nil
+	end
+	for s = leftS, 1, -1 do
+		local status, m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt = ns.DB:SessionPointAt(sessions[s], epoch)
+		if status ~= "empty" then
+			return m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt
+		end
 	end
 	return nil
 end
@@ -572,14 +582,35 @@ function ns.Replay:BreaksPath(kind, extra)
 	return string.sub(name, 1, 9) == "Teleport:"
 end
 
-function ns.Replay:BreakTimes(sessions)
+local breakTimesCache = setmetatable({}, { __mode = "k" })
+
+function ns.Replay:BreakTimes(sessions, oldest, newest)
 	local times = {}
+	local live = ns.DB.session
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:ReadTrack(session)
-		for i = 1, #(track.ek or {}) do
-			if self:BreaksPath(track.ek[i], track.ea and track.ea[i]) then
-				times[#times + 1] = session.s + (track.et[i] or 0)
+		local startAt, endAt = SessionSpan(session)
+		if startAt and (not newest or startAt <= newest) and (not oldest or endAt >= oldest) then
+			local _, evs = ns.DB:TrackCounts(session)
+			if evs > 0 then
+				local cached = session ~= live and breakTimesCache[session]
+				local list
+				if cached and cached.evs == evs then
+					list = cached.times
+				else
+					list = {}
+					ns.DB:EachEvent(nil, session, function(offset, kind, _, _, _, extra)
+						if self:BreaksPath(kind, extra) then
+							list[#list + 1] = session.s + (offset or 0)
+						end
+					end)
+					if session ~= live then
+						breakTimesCache[session] = { evs = evs, times = list }
+					end
+				end
+				for i = 1, #list do
+					times[#times + 1] = list[i]
+				end
 			end
 		end
 	end
@@ -587,16 +618,16 @@ function ns.Replay:BreakTimes(sessions)
 	return times
 end
 
-function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, instanceSpans, cap)
+function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, instanceSpans, cap, localTracks)
 	if oldest == nil and newest == nil then
 		oldest, newest = self:TrailSpan()
 	end
-	breakTimes = breakTimes or self:BreakTimes(sessions)
+	breakTimes = breakTimes or self:BreakTimes(sessions, oldest, newest)
 	local breakIndex = 1
-	instanceSpans = instanceSpans or self:InstanceSpans(sessions)
+	instanceSpans = instanceSpans or self:InstanceSpans(sessions, oldest, newest)
 	local buf = self.pathBuf
 	if not buf then
-		buf = { xs = {}, ys = {}, brk = {}, modes = {}, speeds = {}, times = {}, maps = {} }
+		buf = { xs = {}, ys = {}, brk = {}, modes = {}, speeds = {}, times = {}, maps = {}, prevN = 0 }
 		self.pathBuf = buf
 	end
 	local xs, ys, brk, modes, speeds, times, maps = buf.xs, buf.ys, buf.brk, buf.modes, buf.speeds, buf.times, buf.maps
@@ -605,70 +636,99 @@ function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, in
 	local lastX, lastY, lastMode
 	local open = false
 	local minDistSq = minDist * minDist
+	local function finish()
+		local prevN = buf.prevN or 0
+		if prevN > n then
+			for i = n + 1, prevN do
+				xs[i] = nil
+				ys[i] = nil
+				brk[i] = nil
+				modes[i] = nil
+				speeds[i] = nil
+				times[i] = nil
+				maps[i] = nil
+			end
+		end
+		buf.prevN = n
+		return xs, ys, brk, modes, speeds, times, maps, n
+	end
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:Track(session)
-		local count = #track.t
-		if count > 0 then
-			local origin = session.s
-			local startT = origin + track.t[1]
-			local endT = origin + track.t[count]
-			if newest and startT > newest then
+		local sessStart, sessStop = SessionSpan(session)
+		if sessStart then
+			if newest and sessStart > newest then
 				break
-			elseif not oldest or endT >= oldest then
-				local inferred
-				local i0 = 1
-				if oldest and startT < oldest then
-					i0 = FirstIndexAtOrAfter(track.t, origin, oldest)
+			elseif not oldest or sessStop >= oldest then
+				local track = localTracks and localTracks[session]
+				if not track then
+					track = ns.DB:ReadTrack(session)
+					if localTracks then
+						localTracks[session] = track
+					end
 				end
-				for i = i0, count do
-					local t = origin + track.t[i]
-					if newest and t > newest then
+				local count = #track.t
+				if count > 0 then
+					local origin = session.s
+					local startT = origin + track.t[1]
+					local endT = origin + track.t[count]
+					if newest and startT > newest then
 						break
-					end
-					if self:InsideSkippedInstance(t, instanceSpans) then
-						open = false
-						prevT = t
-					else
-					local px, py = self:Project(track.m[i], track.x[i] / ns.COORD_SCALE, track.y[i] / ns.COORD_SCALE)
-					local mode = track.mode and track.mode[i]
-					if mode == nil then
-						if not inferred then
-							inferred = self:InferModes(track)
+					elseif not oldest or endT >= oldest then
+						local inferred
+						local i0 = 1
+						if oldest and startT < oldest then
+							i0 = FirstIndexAtOrAfter(track.t, origin, oldest)
 						end
-						mode = inferred[i] or ns.Travel.FOOT
-					end
-					local speed = (track.spd and track.spd[i]) or 100
-					local gap = prevT and (t - prevT) > ns.CONTINUE_SECONDS
-					local crosses = false
-					if prevT then
-						crosses, breakIndex = self:CrossesBreak(prevT, t, breakTimes, breakIndex)
-					end
-					if not px or gap then
-						open = false
-					else
-						local keep = not open
-						if open then
-							local dx, dy = px - lastX, py - lastY
-							keep = (dx * dx + dy * dy) >= minDistSq or mode ~= lastMode or crosses
-						end
-						if keep then
-							n = n + 1
-							xs[n] = px
-							ys[n] = py
-							modes[n] = mode
-							speeds[n] = speed
-							times[n] = t
-							maps[n] = track.m[i]
-							brk[n] = (not open) or crosses
-							lastX, lastY, lastMode = px, py, mode
-							open = true
-							if cap and n > cap then
-								return xs, ys, brk, modes, speeds, times, maps, n
+						for i = i0, count do
+							local t = origin + track.t[i]
+							if newest and t > newest then
+								break
+							end
+							if self:InsideSkippedInstance(t, instanceSpans) then
+								open = false
+								prevT = t
+							else
+								local px, py = self:Project(track.m[i], track.x[i] / ns.COORD_SCALE, track.y[i] / ns.COORD_SCALE)
+								local mode = track.mode and track.mode[i]
+								if mode == nil then
+									if not inferred then
+										inferred = self:InferModes(track)
+									end
+									mode = inferred[i] or ns.Travel.FOOT
+								end
+								local speed = (track.spd and track.spd[i]) or 100
+								local gap = prevT and (t - prevT) > ns.CONTINUE_SECONDS
+								local crosses = false
+								if prevT then
+									crosses, breakIndex = self:CrossesBreak(prevT, t, breakTimes, breakIndex)
+								end
+								if not px or gap then
+									open = false
+								else
+									local keep = not open
+									if open then
+										local dx, dy = px - lastX, py - lastY
+										keep = (dx * dx + dy * dy) >= minDistSq or mode ~= lastMode or crosses
+									end
+									if keep then
+										n = n + 1
+										xs[n] = px
+										ys[n] = py
+										modes[n] = mode
+										speeds[n] = speed
+										times[n] = t
+										maps[n] = track.m[i]
+										brk[n] = (not open) or crosses
+										lastX, lastY, lastMode = px, py, mode
+										open = true
+										if cap and n > cap then
+											return finish()
+										end
+									end
+								end
+								prevT = t
 							end
 						end
-					end
-					prevT = t
 					end
 				end
 			end
@@ -690,7 +750,7 @@ function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, in
 			end
 		end
 	end
-	return xs, ys, brk, modes, speeds, times, maps, n
+	return finish()
 end
 
 function ns.Replay:UsingReplayTrail()
@@ -944,19 +1004,21 @@ end
 
 function ns.Replay:DrawPath(sessions)
 	local oldest, newest = self:TrailSpan()
-	local breakTimes = self:BreakTimes(sessions)
-	local instanceSpans = self:InstanceSpans(sessions)
+	local breakTimes = self:BreakTimes(sessions, oldest, newest)
+	local instanceSpans = self:InstanceSpans(sessions, oldest, newest)
+	local localTracks = {}
 	local minDist = 0.0015
 	local xs, ys, brk, modes, speeds, times, maps, n
 	for attempt = 1, 5 do
 		xs, ys, brk, modes, speeds, times, maps, n = self:CollectPath(
-			sessions, minDist, oldest, newest, breakTimes, instanceSpans, attempt < 5 and LINE_CAP or nil
+			sessions, minDist, oldest, newest, breakTimes, instanceSpans, LINE_CAP, localTracks
 		)
 		if n <= LINE_CAP then
 			break
 		end
 		minDist = minDist * 2
 	end
+	self.pathMinDist = minDist
 	self.lineUsed = 0
 	self.segmentCount = 0
 	self.hoverGen = (self.hoverGen or 0) + 1
@@ -971,6 +1033,9 @@ function ns.Replay:DrawPath(sessions)
 	local ctx = self:FadeContext()
 	self.segments = self.segments or {}
 	for i = 2, n do
+		if self.segmentCount >= LINE_CAP then
+			break
+		end
 		if not brk[i] then
 			local line = self:AcquireLine(layer)
 			if line then
@@ -1022,7 +1087,7 @@ function ns.Replay:RestStartWorthDrawing(track, index, sessionStart)
 	return (stop - startAt) >= REST_STAT_MIN
 end
 
-function ns.Replay:DrawMarkers(sessions)
+function ns.Replay:DrawMarkers(sessions, stance)
 	self.markerUsed = 0
 	if not ns.Config:ShowMarkers() then
 		self:HideSpareMarkers()
@@ -1038,8 +1103,9 @@ function ns.Replay:DrawMarkers(sessions)
 	local oldest, newest = self:TrailSpan()
 	local ctx = self:FadeContext()
 	local fishCluster = {}
-	local tipFishing = self:PlayheadStance() == "fish"
+	local tipFishing = (stance or self:PlayheadStance()) == "fish"
 	local tipMap, tipX, tipY = self:PlayheadPlace()
+	local localEvents = {}
 	local function draw(wantKill, cap)
 		local shown = 0
 		for s = #sessions, 1, -1 do
@@ -1050,7 +1116,11 @@ function ns.Replay:DrawMarkers(sessions)
 			local sessStart = session.s or 0
 			local sessStop = ns.DB:SessionStop(session) or sessStart
 			if (not oldest or sessStop >= oldest - 2) and (not newest or sessStart <= newest + 2) then
-				local track = ns.DB:Track(session)
+				local track = localEvents[session]
+				if not track then
+					track = ns.DB:ReadEvents(session)
+					localEvents[session] = track
+				end
 				for i = #track.ek, 1, -1 do
 					if shown >= cap then
 						break
@@ -1165,6 +1235,8 @@ function ns.Replay:ClassColor()
 	return r, g, b
 end
 
+local stanceEventCache = setmetatable({}, { __mode = "k" })
+
 -- "fish" replaces the class tip entirely; "parked" is the idle/AFK ring.
 function ns.Replay:PlayheadStance()
 	local sessions = self.sessions
@@ -1173,31 +1245,55 @@ function ns.Replay:PlayheadStance()
 		return "move"
 	end
 	local active = {}
+	local live = ns.DB.session
+	local function applyStance(kind, extra)
+		local spec = ns.EventSpec and ns.EventSpec[kind]
+		if not spec then
+			return
+		end
+		if spec.shape == "span" and spec.playhead then
+			if not extra or extra == 0 then
+				active[kind] = true
+				if spec.blocksAFK then
+					active[Kind.AFK_START] = false
+				end
+			elseif extra == 1 then
+				active[kind] = false
+			end
+		elseif spec.shape == "pair" and spec.playhead then
+			active[kind] = true
+		elseif spec.shape == "pairEnd" and spec.pairStart then
+			active[spec.pairStart] = false
+		end
+	end
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:ReadTrack(session)
-		for i = 1, #(track.ek or {}) do
-			local at = session.s + (track.et[i] or 0)
-			if at > when then
-				break
-			end
-			local kind = track.ek[i]
-			local extra = track.ea[i]
-			local spec = ns.EventSpec and ns.EventSpec[kind]
-			if spec then
-				if spec.shape == "span" and spec.playhead then
-					if not extra or extra == 0 then
-						active[kind] = true
-						if spec.blocksAFK then
-							active[Kind.AFK_START] = false
+		if type(session.s) == "number" and session.s <= when then
+			local _, evs = ns.DB:TrackCounts(session)
+			if evs > 0 then
+				local cached = session ~= live and stanceEventCache[session]
+				local list
+				if cached and cached.evs == evs then
+					list = cached.events
+				else
+					list = {}
+					ns.DB:EachEvent(nil, session, function(offset, kind, _, _, _, extra)
+						local spec = ns.EventSpec and ns.EventSpec[kind]
+						if spec and (spec.playhead or (spec.shape == "pairEnd" and spec.pairStart)) then
+							list[#list + 1] = session.s + (offset or 0)
+							list[#list + 1] = kind
+							list[#list + 1] = extra or 0
 						end
-					elseif extra == 1 then
-						active[kind] = false
+					end)
+					if session ~= live then
+						stanceEventCache[session] = { evs = evs, events = list }
 					end
-				elseif spec.shape == "pair" and spec.playhead then
-					active[kind] = true
-				elseif spec.shape == "pairEnd" and spec.pairStart then
-					active[spec.pairStart] = false
+				end
+				for i = 1, #list, 3 do
+					if list[i] > when then
+						break
+					end
+					applyStance(list[i + 1], list[i + 2])
 				end
 			end
 		end
@@ -1221,15 +1317,14 @@ function ns.Replay:PlayheadStance()
 	if parked then
 		return "parked"
 	end
-	local s1, i1, s2, i2 = Locate(sessions, when)
-	if not s1 then
+	local map1, x1, y1, t1, map2, x2, y2, _, prevMap, prevX, prevY, prevT = LocatePoint(sessions, when)
+	if not map1 then
 		return "move"
 	end
-	local map1, x1, y1, t1 = self:SampleXY(sessions[s1], i1)
-	local map2, x2, y2, t2 = self:SampleXY(sessions[s2], i2)
-	if i1 == i2 and i1 > 1 then
-		map1, x1, y1, t1 = self:SampleXY(sessions[s1], i1 - 1)
-		map2, x2, y2, t2 = self:SampleXY(sessions[s2], i2)
+	if prevMap then
+		-- When playhead is at/past the last point (i1 == i2 and i1 > 1), compare against i1 - 1.
+		map2, x2, y2 = map1, x1, y1
+		map1, x1, y1, t1 = prevMap, prevX, prevY, prevT
 	end
 	if map1 ~= map2 then
 		return "move"
@@ -1303,7 +1398,7 @@ function ns.Replay:StyleDot(mode)
 	dot.texture:SetVertexColor(r, g, b, 1)
 end
 
-function ns.Replay:PositionDot(x, y)
+function ns.Replay:PositionDot(x, y, stance)
 	local canvas = self:Canvas()
 	if not canvas or not self.dot then
 		return
@@ -1313,7 +1408,7 @@ function ns.Replay:PositionDot(x, y)
 		self.dot:Hide()
 		return
 	end
-	local mode = self:PlayheadStance()
+	local mode = stance or self:PlayheadStance()
 	self:StyleDot(mode)
 	ns.Map:Use():FitPin(self.dot, 12)
 	ns.Map:Use():Place(self.dot, x, y)
@@ -1321,22 +1416,15 @@ function ns.Replay:PositionDot(x, y)
 	self.dot:Show()
 end
 
-function ns.Replay:SampleXY(session, index)
-	local track = ns.DB:Track(session)
-	return track.m[index], track.x[index] / ns.COORD_SCALE, track.y[index] / ns.COORD_SCALE, session.s + track.t[index]
-end
-
 function ns.Replay:PlayheadPlace()
 	local sessions = self.sessions
 	if not sessions or not self.playhead then
 		return nil
 	end
-	local s1, i1, s2, i2 = Locate(sessions, self.playhead)
-	if not s1 then
+	local map1, x1, y1, t1, map2, x2, y2, t2 = LocatePoint(sessions, self.playhead)
+	if not map1 then
 		return nil
 	end
-	local map1, x1, y1, t1 = self:SampleXY(sessions[s1], i1)
-	local map2, x2, y2, t2 = self:SampleXY(sessions[s2], i2)
 	local mapID, x, y = map1, x1, y1
 	if map1 == map2 and t2 > t1 then
 		local alpha = (self.playhead - t1) / (t2 - t1)
@@ -1353,13 +1441,14 @@ function ns.Replay:PlayheadPlace()
 	return mapID, x, y
 end
 
-function ns.Replay:UpdateDot()
+function ns.Replay:UpdateDot(stance)
 	-- Glancing keeps the saved replay position, but the dot belongs at the end of the live trail.
 	local glance = not self:UsingReplayTrail()
 	local saved
 	if glance then
 		saved = self.playhead
 		self.playhead = self.t1
+		stance = nil
 	end
 	local mapID, x, y = self:PlayheadPlace()
 	local px, py
@@ -1367,7 +1456,7 @@ function ns.Replay:UpdateDot()
 		px, py = self:Project(mapID, x, y)
 	end
 	if px then
-		self:PositionDot(px, py)
+		self:PositionDot(px, py, stance)
 	elseif self.dot then
 		self.dot:Hide()
 	end
@@ -1438,6 +1527,8 @@ function ns.Replay:RestStillSeconds(track, modes, sessionStart, fromT, toT)
 	return toT - fromT
 end
 
+local statsSessionCache = setmetatable({}, { __mode = "k" })
+
 function ns.Replay:CollectStats(sessions)
 	local recorded, afk, idle = 0, 0, 0
 	local footTime, mountTime, flightTime = 0, 0, 0
@@ -1455,14 +1546,15 @@ function ns.Replay:CollectStats(sessions)
 		inside[kind] = 0
 	end
 	local scale = ns.COORD_SCALE
+	local live = ns.DB.session
+	local isLevelClip = (self.mode == "level" and self.levelLo and self.t0 and self.t1) and true or false
 	for s = 1, #sessions do
 		local session = sessions[s]
 		local endT = ns.DB:SessionStop(session) or session.s
 		if self.mode == "level" and self.t1 and self.t1 < endT then
 			endT = self.t1
 		end
-		local clip = self.mode == "level" and self.levelLo and self.t0 and self.t1
-		if not clip then
+		if not isLevelClip then
 			local fullEnd = ns.DB:SessionStop(session) or session.s
 			if fullEnd > session.s then
 				recorded = recorded + (fullEnd - session.s)
@@ -1471,142 +1563,268 @@ function ns.Replay:CollectStats(sessions)
 			turnins = turnins + (session.quests or 0)
 			levels = levels + ns.DB:LevelsGained(session)
 		end
-		local track = ns.DB:ReadTrack(session)
-		samples = samples + #track.t
-		local modes = track.mode
-		if not modes or #modes < #track.t then
-			modes = self:InferModes(track)
-		end
-		for i = 1, #track.t do
-			local sampleT = session.s + (track.t[i] or 0)
-			if self.mode == "level" and self.levelLo and self.t0 and (sampleT < self.t0 or sampleT > self.t1) then
-				sampleT = nil
+		local pts, evs = ns.DB:TrackCounts(session)
+		local canCache = (not isLevelClip) and (session ~= live)
+		local cached = canCache and statsSessionCache[session]
+		if cached and cached.pts == pts and cached.evs == evs and cached.seen == (session.seen or 0) then
+			samples = samples + cached.samples
+			footTime = footTime + cached.footTime
+			mountTime = mountTime + cached.mountTime
+			flightTime = flightTime + cached.flightTime
+			footYards = footYards + cached.footYards
+			mountYards = mountYards + cached.mountYards
+			flightYards = flightYards + cached.flightYards
+			if cached.yardsKnown then
+				yardsKnown = true
 			end
-			if sampleT then
-			local mapID = track.m[i]
-			if mapID and not zones[mapID] then
-				zones[mapID] = true
-				zoneCount = zoneCount + 1
+			speedTime = speedTime + cached.speedTime
+			speedSum = speedSum + cached.speedSum
+			if cached.maxSpeed > maxSpeed then
+				maxSpeed = cached.maxSpeed
 			end
-			local spd = track.spd and track.spd[i]
-			if PlainNumber(spd) and spd > maxSpeed then
-				maxSpeed = spd
+			afk = afk + cached.afk
+			idle = idle + cached.idle
+			camp = camp + cached.camp
+			slept = slept + cached.slept
+			accepts = accepts + cached.accepts
+			deaths = deaths + cached.deaths
+			summons = summons + cached.summons
+			hearths = hearths + cached.hearths
+			flights = flights + cached.flights
+			mounts = mounts + cached.mounts
+			portals = portals + cached.portals
+			trainers = trainers + cached.trainers
+			zoneChanges = zoneChanges + cached.zoneChanges
+			for mapID in pairs(cached.zones) do
+				if not zones[mapID] then
+					zones[mapID] = true
+					zoneCount = zoneCount + 1
+				end
 			end
-			if i > 1 and mapID and mapID == track.m[i - 1] then
-				local dt = (track.t[i] or 0) - (track.t[i - 1] or 0)
-				if dt > 0 and dt <= TRAVEL_GAP then
-					local mode = modes[i] or ns.Travel.FOOT
-					if mode == ns.Travel.FLIGHT then
-						flightTime = flightTime + dt
-					elseif mode == ns.Travel.MOUNT then
-						mountTime = mountTime + dt
-					else
-						footTime = footTime + dt
+			for k, v in pairs(cached.entered) do
+				entered[k] = (entered[k] or 0) + v
+			end
+			for k, v in pairs(cached.inside) do
+				inside[k] = (inside[k] or 0) + v
+			end
+		else
+			local sAfk, sIdle, sCamp, sSlept = 0, 0, 0, 0
+			local sFootT, sMountT, sFlightT = 0, 0, 0
+			local sFootY, sMountY, sFlightY, sYardsKnown = 0, 0, 0, false
+			local sSpeedT, sSpeedSum, sMaxSpeed = 0, 0, 0
+			local sAccepts, sDeaths, sSummons, sHearths, sFlights, sMounts, sPortals, sTrainers, sZoneChanges = 0, 0, 0, 0, 0, 0, 0, 0, 0
+			local sZones = {}
+			local sEntered, sInside = {}, {}
+			local track = ns.DB:ReadTrack(session)
+			local sSamples = #track.t
+			local modes = track.mode
+			if not modes or #modes < sSamples then
+				modes = self:InferModes(track)
+			end
+			for i = 1, sSamples do
+				local sampleT = session.s + (track.t[i] or 0)
+				if isLevelClip and (sampleT < self.t0 or sampleT > self.t1) then
+					sampleT = nil
+				end
+				if sampleT then
+					local mapID = track.m[i]
+					if mapID then
+						sZones[mapID] = true
 					end
-					if PlainNumber(spd) and spd > 0 then
-						speedTime = speedTime + dt
-						speedSum = speedSum + (spd * dt)
+					local spd = track.spd and track.spd[i]
+					if PlainNumber(spd) and spd > sMaxSpeed then
+						sMaxSpeed = spd
 					end
-					local size = self:MapYards(mapID)
-					if size then
-						local dx = ((track.x[i] or 0) - (track.x[i - 1] or 0)) / scale * size[1]
-						local dy = ((track.y[i] or 0) - (track.y[i - 1] or 0)) / scale * size[2]
-						local yards = math.sqrt((dx * dx) + (dy * dy))
-						yardsKnown = true
-						if mode == ns.Travel.FLIGHT then
-							flightYards = flightYards + yards
-						elseif mode == ns.Travel.MOUNT then
-							mountYards = mountYards + yards
-						else
-							footYards = footYards + yards
+					if i > 1 and mapID and mapID == track.m[i - 1] then
+						local dt = (track.t[i] or 0) - (track.t[i - 1] or 0)
+						if dt > 0 and dt <= TRAVEL_GAP then
+							local mode = modes[i] or ns.Travel.FOOT
+							if mode == ns.Travel.FLIGHT then
+								sFlightT = sFlightT + dt
+							elseif mode == ns.Travel.MOUNT then
+								sMountT = sMountT + dt
+							else
+								sFootT = sFootT + dt
+							end
+							if PlainNumber(spd) and spd > 0 then
+								sSpeedT = sSpeedT + dt
+								sSpeedSum = sSpeedSum + (spd * dt)
+							end
+							local size = self:MapYards(mapID)
+							if size then
+								local dx = ((track.x[i] or 0) - (track.x[i - 1] or 0)) / scale * size[1]
+								local dy = ((track.y[i] or 0) - (track.y[i - 1] or 0)) / scale * size[2]
+								local yards = math.sqrt((dx * dx) + (dy * dy))
+								sYardsKnown = true
+								if mode == ns.Travel.FLIGHT then
+									sFlightY = sFlightY + yards
+								elseif mode == ns.Travel.MOUNT then
+									sMountY = sMountY + yards
+								else
+									sFootY = sFootY + yards
+								end
+							end
 						end
 					end
 				end
 			end
+			local afkStart, idleStart, instStart, instType, campStart, sleepStart
+			for i = 1, #(track.ek or {}) do
+				local kind = track.ek[i]
+				local t = session.s + (track.et[i] or 0)
+				local extra = track.ea[i]
+				if isLevelClip and (t < self.t0 or t > self.t1) then
+					kind = nil
+				end
+				if kind == Kind.KILL and isLevelClip then
+					kills = kills + 1
+				elseif kind == Kind.QUEST_TURNIN and isLevelClip then
+					turnins = turnins + 1
+				elseif kind == Kind.AFK_START then
+					afkStart = t
+				elseif kind == Kind.AFK_END and afkStart then
+					if t > afkStart then
+						sAfk = sAfk + (t - afkStart)
+					end
+					afkStart = nil
+				elseif kind == Kind.IDLE and (not extra or extra == 0) then
+					idleStart = t
+				elseif kind == Kind.IDLE and extra == 1 and idleStart then
+					if t > idleStart then
+						sIdle = sIdle + (t - idleStart)
+					end
+					idleStart = nil
+				elseif kind == Kind.CAMP and (not extra or extra == 0) then
+					campStart = t
+				elseif kind == Kind.CAMP and extra == 1 and campStart then
+					sCamp = sCamp + self:RestStillSeconds(track, modes, session.s, campStart, t)
+					campStart = nil
+				elseif kind == Kind.SLEEP and (not extra or extra == 0) then
+					sleepStart = t
+				elseif kind == Kind.SLEEP and extra == 1 and sleepStart then
+					sSlept = sSlept + self:RestStillSeconds(track, modes, session.s, sleepStart, t)
+					sleepStart = nil
+				elseif kind == Kind.INSTANCE_ENTER then
+					instStart = t
+					instType = ns.DB:ReadInstance(extra)
+					if not entered[instType] then
+						instType = ns.Instance.OTHER
+					end
+					sEntered[instType] = (sEntered[instType] or 0) + 1
+				elseif kind == Kind.INSTANCE_LEAVE and instStart then
+					if t > instStart and inside[instType] then
+						sInside[instType] = (sInside[instType] or 0) + (t - instStart)
+					end
+					instStart, instType = nil, nil
+				elseif kind == Kind.QUEST_ACCEPT then
+					sAccepts = sAccepts + 1
+				elseif kind == Kind.DEATH then
+					sDeaths = sDeaths + 1
+				elseif kind == Kind.SUMMON and (not extra or extra == 0) then
+					sSummons = sSummons + 1
+				elseif kind == Kind.PORTAL then
+					sPortals = sPortals + 1
+				elseif kind == Kind.TRAINER then
+					sTrainers = sTrainers + 1
+				elseif kind == Kind.HEARTH then
+					sHearths = sHearths + 1
+				elseif kind == Kind.FLIGHT_START then
+					sFlights = sFlights + 1
+				elseif kind == Kind.MOUNT then
+					sMounts = sMounts + 1
+				elseif kind == Kind.ZONE then
+					sZoneChanges = sZoneChanges + 1
+				end
 			end
-		end
-		local afkStart, idleStart, instStart, instType, campStart, sleepStart
-		for i = 1, #(track.ek or {}) do
-			local kind = track.ek[i]
-			local t = session.s + (track.et[i] or 0)
-			local extra = track.ea[i]
-			if self.mode == "level" and self.levelLo and self.t0 and (t < self.t0 or t > self.t1) then
-				kind = nil
+			if afkStart and endT > afkStart then
+				sAfk = sAfk + (endT - afkStart)
 			end
-			if kind == Kind.KILL and self.mode == "level" and self.levelLo then
-				kills = kills + 1
-			elseif kind == Kind.QUEST_TURNIN and self.mode == "level" and self.levelLo then
-				turnins = turnins + 1
-			elseif kind == Kind.AFK_START then
-				afkStart = t
-			elseif kind == Kind.AFK_END and afkStart then
-				if t > afkStart then
-					afk = afk + (t - afkStart)
-				end
-				afkStart = nil
-			elseif kind == Kind.IDLE and (not extra or extra == 0) then
-				idleStart = t
-			elseif kind == Kind.IDLE and extra == 1 and idleStart then
-				if t > idleStart then
-					idle = idle + (t - idleStart)
-				end
-				idleStart = nil
-			elseif kind == Kind.CAMP and (not extra or extra == 0) then
-				campStart = t
-			elseif kind == Kind.CAMP and extra == 1 and campStart then
-				camp = camp + self:RestStillSeconds(track, modes, session.s, campStart, t)
-				campStart = nil
-			elseif kind == Kind.SLEEP and (not extra or extra == 0) then
-				sleepStart = t
-			elseif kind == Kind.SLEEP and extra == 1 and sleepStart then
-				slept = slept + self:RestStillSeconds(track, modes, session.s, sleepStart, t)
-				sleepStart = nil
-			elseif kind == Kind.INSTANCE_ENTER then
-				instStart = t
-				instType = ns.DB:ReadInstance(extra)
-				if not entered[instType] then
-					instType = ns.Instance.OTHER
-				end
-				entered[instType] = entered[instType] + 1
-			elseif kind == Kind.INSTANCE_LEAVE and instStart then
-				if t > instStart and inside[instType] then
-					inside[instType] = inside[instType] + (t - instStart)
-				end
-				instStart, instType = nil, nil
-			elseif kind == Kind.QUEST_ACCEPT then
-				accepts = accepts + 1
-			elseif kind == Kind.DEATH then
-				deaths = deaths + 1
-			elseif kind == Kind.SUMMON and (not extra or extra == 0) then
-				summons = summons + 1
-			elseif kind == Kind.PORTAL then
-				portals = portals + 1
-			elseif kind == Kind.TRAINER then
-				trainers = trainers + 1
-			elseif kind == Kind.HEARTH then
-				hearths = hearths + 1
-			elseif kind == Kind.FLIGHT_START then
-				flights = flights + 1
-			elseif kind == Kind.MOUNT then
-				mounts = mounts + 1
-			elseif kind == Kind.ZONE then
-				zoneChanges = zoneChanges + 1
+			if idleStart and endT > idleStart then
+				sIdle = sIdle + (endT - idleStart)
 			end
-		end
-		if afkStart and endT > afkStart then
-			afk = afk + (endT - afkStart)
-		end
-		if idleStart and endT > idleStart then
-			idle = idle + (endT - idleStart)
-		end
-		if campStart and endT > campStart then
-			camp = camp + self:RestStillSeconds(track, modes, session.s, campStart, endT)
-		end
-		if sleepStart and endT > sleepStart then
-			slept = slept + self:RestStillSeconds(track, modes, session.s, sleepStart, endT)
-		end
-		if instStart and endT > instStart and inside[instType] then
-			inside[instType] = inside[instType] + (endT - instStart)
+			if campStart and endT > campStart then
+				sCamp = sCamp + self:RestStillSeconds(track, modes, session.s, campStart, endT)
+			end
+			if sleepStart and endT > sleepStart then
+				sSlept = sSlept + self:RestStillSeconds(track, modes, session.s, sleepStart, endT)
+			end
+			if instStart and endT > instStart and inside[instType] then
+				sInside[instType] = (sInside[instType] or 0) + (endT - instStart)
+			end
+			if canCache then
+				statsSessionCache[session] = {
+					pts = pts,
+					evs = evs,
+					seen = session.seen or 0,
+					samples = sSamples,
+					footTime = sFootT,
+					mountTime = sMountT,
+					flightTime = sFlightT,
+					footYards = sFootY,
+					mountYards = sMountY,
+					flightYards = sFlightY,
+					yardsKnown = sYardsKnown,
+					speedTime = sSpeedT,
+					speedSum = sSpeedSum,
+					maxSpeed = sMaxSpeed,
+					afk = sAfk,
+					idle = sIdle,
+					camp = sCamp,
+					slept = sSlept,
+					accepts = sAccepts,
+					deaths = sDeaths,
+					summons = sSummons,
+					hearths = sHearths,
+					flights = sFlights,
+					mounts = sMounts,
+					portals = sPortals,
+					trainers = sTrainers,
+					zoneChanges = sZoneChanges,
+					zones = sZones,
+					entered = sEntered,
+					inside = sInside,
+				}
+			end
+			samples = samples + sSamples
+			footTime = footTime + sFootT
+			mountTime = mountTime + sMountT
+			flightTime = flightTime + sFlightT
+			footYards = footYards + sFootY
+			mountYards = mountYards + sMountY
+			flightYards = flightYards + sFlightY
+			if sYardsKnown then
+				yardsKnown = true
+			end
+			speedTime = speedTime + sSpeedT
+			speedSum = speedSum + sSpeedSum
+			if sMaxSpeed > maxSpeed then
+				maxSpeed = sMaxSpeed
+			end
+			afk = afk + sAfk
+			idle = idle + sIdle
+			camp = camp + sCamp
+			slept = slept + sSlept
+			accepts = accepts + sAccepts
+			deaths = deaths + sDeaths
+			summons = summons + sSummons
+			hearths = hearths + sHearths
+			flights = flights + sFlights
+			mounts = mounts + sMounts
+			portals = portals + sPortals
+			trainers = trainers + sTrainers
+			zoneChanges = zoneChanges + sZoneChanges
+			for mapID in pairs(sZones) do
+				if not zones[mapID] then
+					zones[mapID] = true
+					zoneCount = zoneCount + 1
+				end
+			end
+			for k, v in pairs(sEntered) do
+				entered[k] = (entered[k] or 0) + v
+			end
+			for k, v in pairs(sInside) do
+				inside[k] = (inside[k] or 0) + v
+			end
 		end
 	end
 	if self.mode == "level" and self.levelLo then
@@ -2366,10 +2584,18 @@ end
 
 function ns.Replay:ChapterKey(sessions)
 	local parts = { tostring(#sessions) }
+	local current = ns.DB.session
 	for i = 1, #sessions do
 		local session = sessions[i]
 		local pts, evs = ns.DB:TrackCounts(session)
-		parts[#parts + 1] = string.format("%s.%s.%s", session.id or i, pts, evs)
+		if session == current then
+			local track = ns.DB:LoadedTrack(session)
+			local lastMap = (track and track.m and #track.m > 0) and track.m[#track.m] or 0
+			local seenBucket = math.floor((session.seen or 0) / 30)
+			parts[#parts + 1] = string.format("%s.L%s.%s.%s", session.id or i, lastMap, seenBucket, evs)
+		else
+			parts[#parts + 1] = string.format("%s.%s.%s", session.id or i, pts, evs)
+		end
 	end
 	parts[#parts + 1] = string.format("%s.%s.%s.%s", self.mode or "", self.levelLo or "", self.levelHi or "", self.t0 or "")
 	return table.concat(parts, ":")
@@ -2897,25 +3123,28 @@ end
 
 -- Map of the first path sample after a teleport cast. A same-zone hop
 -- lands on fromMap and returns nil so CollectChapters skips the chapter.
-function ns.Replay:TeleportArrival(sessions, eventT, fromMap)
+function ns.Replay:TeleportArrival(sessions, eventT, fromMap, localTracks)
 	if not eventT or not fromMap or fromMap == 0 then
 		return nil
 	end
 	local bestMap, bestT
 	for s = 1, #(sessions or {}) do
 		local session = sessions[s]
-		local track = ns.DB:Track(session)
-		local origin = session.s
-		for i = 1, #track.t do
-			local t = origin + (track.t[i] or 0)
-			if t > eventT + 45 then
-				break
-			end
-			local mapID = track.m[i]
-			if mapID and mapID ~= 0 and t > eventT then
-				if not bestT or t < bestT then
-					bestT = t
-					bestMap = mapID
+		local startAt, endAt = SessionSpan(session)
+		if startAt and startAt <= eventT + 45 and endAt >= eventT then
+			local track = (localTracks and localTracks[session]) or ns.DB:ReadTrack(session)
+			local origin = session.s
+			for i = 1, #track.t do
+				local t = origin + (track.t[i] or 0)
+				if t > eventT + 45 then
+					break
+				end
+				local mapID = track.m[i]
+				if mapID and mapID ~= 0 and t > eventT then
+					if not bestT or t < bestT then
+						bestT = t
+						bestMap = mapID
+					end
 				end
 			end
 		end
@@ -2931,38 +3160,65 @@ function ns.Replay:InstanceSkips(inst)
 	return inst ~= ns.Instance.PVP and inst ~= ns.Instance.ARENA
 end
 
-function ns.Replay:InstanceSpans(sessions)
+local instanceDoorsCache = setmetatable({}, { __mode = "k" })
+
+function ns.Replay:InstanceSpans(sessions, oldest, newest)
 	local spans = {}
 	local open
+	local live = ns.DB.session
 	for s = 1, #(sessions or {}) do
 		local session = sessions[s]
-		local track = ns.DB:Track(session)
-		local endT = ns.DB:SessionStop(session) or session.s
-		for i = 1, #(track.ek or {}) do
-			local kind = track.ek[i]
-			local t = session.s + (track.et[i] or 0)
-			if kind == Kind.INSTANCE_ENTER then
-				if open then
-					open.tEnd = t
-					spans[#spans + 1] = open
+		local startAt, endT = SessionSpan(session)
+		if startAt and (not newest or startAt <= newest) and (not oldest or endT >= oldest) then
+			local _, evs = ns.DB:TrackCounts(session)
+			if evs > 0 then
+				local cached = session ~= live and instanceDoorsCache[session]
+				local doors
+				if cached and cached.evs == evs then
+					doors = cached.doors
+				else
+					doors = {}
+					ns.DB:EachEvent(nil, session, function(offset, kind, mapID, _, _, extra)
+						if kind == Kind.INSTANCE_ENTER or kind == Kind.INSTANCE_LEAVE then
+							doors[#doors + 1] = session.s + (offset or 0)
+							doors[#doors + 1] = kind
+							doors[#doors + 1] = mapID or 0
+							doors[#doors + 1] = extra or 0
+						end
+					end)
+					if session ~= live then
+						instanceDoorsCache[session] = { evs = evs, doors = doors }
+					end
 				end
-				local instType = ns.DB:ReadInstance(track.ea[i])
-				open = {
-					t = t,
-					map = track.em[i],
-					inst = instType,
-					skip = self:InstanceSkips(instType),
-				}
-			elseif kind == Kind.INSTANCE_LEAVE and open then
-				open.tEnd = t
+				for i = 1, #doors, 4 do
+					local t = doors[i]
+					local kind = doors[i + 1]
+					local mapID = doors[i + 2]
+					local extra = doors[i + 3]
+					if kind == Kind.INSTANCE_ENTER then
+						if open then
+							open.tEnd = t
+							spans[#spans + 1] = open
+						end
+						local instType = ns.DB:ReadInstance(extra)
+						open = {
+							t = t,
+							map = mapID,
+							inst = instType,
+							skip = self:InstanceSkips(instType),
+						}
+					elseif kind == Kind.INSTANCE_LEAVE and open then
+						open.tEnd = t
+						spans[#spans + 1] = open
+						open = nil
+					end
+				end
+			end
+			if open then
+				open.tEnd = endT
 				spans[#spans + 1] = open
 				open = nil
 			end
-		end
-		if open then
-			open.tEnd = endT
-			spans[#spans + 1] = open
-			open = nil
 		end
 	end
 	return spans
@@ -2991,6 +3247,8 @@ function ns.Replay:InstanceSkipTo(at)
 	end
 end
 
+local chapterSessionCache = setmetatable({}, { __mode = "k" })
+
 function ns.Replay:CollectChapters(sessions)
 	local visits = {}
 	local open
@@ -3007,8 +3265,26 @@ function ns.Replay:CollectChapters(sessions)
 		[Kind.DEATH] = true,
 		[Kind.INSTANCE_ENTER] = true,
 	}
-	for s = 1, #sessions do
-		local session = sessions[s]
+	local chapters = {}
+	local live = ns.DB.session
+	local function extractSession(session)
+		local pts, evs = ns.DB:TrackCounts(session)
+		local canCache = session ~= live
+		local cached = canCache and chapterSessionCache[session]
+		if cached and cached.pts == pts and cached.evs == evs then
+			return cached
+		end
+		local sVisits = {}
+		local sOpen
+		local function closeLocal()
+			if not sOpen then
+				return
+			end
+			sVisits[#sVisits + 1] = sOpen
+			sOpen = nil
+		end
+		local sEvents = {}
+		local sWork = {}
 		local track = ns.DB:ReadTrack(session)
 		local modes = track.mode
 		if not modes or #modes < #track.t then
@@ -3019,68 +3295,87 @@ function ns.Replay:CollectChapters(sessions)
 			local mode = modes[i] or ns.Travel.FOOT
 			local t = session.s + (track.t[i] or 0)
 			if not mapID or mode == ns.Travel.FLIGHT then
-				closeVisit()
-			elseif open and open.map == mapID then
-				open.last = t
+				closeLocal()
+			elseif sOpen and sOpen.map == mapID then
+				sOpen.last = t
 			else
-				closeVisit()
-				open = { map = mapID, first = t, last = t, work = false }
+				closeLocal()
+				sOpen = { map = mapID, first = t, last = t, work = false }
 			end
 		end
-		for i = 1, #(track.ek or {}) do
-			if workKind[track.ek[i]] then
-				local t = session.s + (track.et[i] or 0)
-				local mapID = track.em[i]
-				if mapID and mapID > 0 then
-					for v = 1, #visits do
-						local visit = visits[v]
-						if t >= visit.first - 30 and t <= visit.last + 30 and mapID == visit.map then
-							visit.work = true
-						end
-					end
-					if open and t >= open.first - 30 and t <= open.last + 30 and mapID == open.map then
-						open.work = true
-					end
-				end
-			end
-		end
-	end
-	closeVisit()
-
-	local chapters = {}
-	for i = 1, #visits do
-		local visit = visits[i]
-		if visit.work or (visit.last - visit.first) >= STAY_SECONDS then
-			chapters[#chapters + 1] = { t = visit.first, map = visit.map, kind = "zone" }
-		end
-	end
-	for s = 1, #sessions do
-		local session = sessions[s]
-		local track = ns.DB:ReadTrack(session)
+		closeLocal()
+		local localTracks = { [session] = track }
 		for i = 1, #(track.ek or {}) do
 			local kind = track.ek[i]
 			local extra = track.ea and track.ea[i]
-			local eventT = session.s + (track.et[i] or 0)
+			local t = session.s + (track.et[i] or 0)
 			local mapID = track.em[i]
+			if workKind[kind] and mapID and mapID > 0 then
+				sWork[#sWork + 1] = { t = t, map = mapID }
+			end
 			local chapterKind
 			if kind == Kind.FLIGHT_END then
 				chapterKind = "land"
 			elseif kind == Kind.HEARTH then
 				chapterKind = "hearth"
 			elseif kind == Kind.PORTAL and self:BreaksPath(kind, extra) then
-				local arrival = self:TeleportArrival(sessions, eventT, mapID)
+				local arrival = self:TeleportArrival(sessions, t, mapID, localTracks)
 				if arrival then
 					chapterKind = "teleport"
 					mapID = arrival
 				end
 			end
 			if chapterKind then
-				chapters[#chapters + 1] = {
-					t = eventT,
+				sEvents[#sEvents + 1] = {
+					t = t,
 					map = mapID,
 					kind = chapterKind,
 				}
 			end
+		end
+		local entry = { pts = pts, evs = evs, visits = sVisits, work = sWork, events = sEvents }
+		if canCache then
+			chapterSessionCache[session] = entry
+		end
+		return entry
+	end
+	for s = 1, #sessions do
+		local entry = extractSession(sessions[s])
+		local sVisits = entry.visits
+		for i = 1, #sVisits do
+			local sv = sVisits[i]
+			if open and open.map == sv.map then
+				open.last = sv.last
+			else
+				closeVisit()
+				open = { map = sv.map, first = sv.first, last = sv.last, work = false }
+			end
+		end
+		local sWork = entry.work
+		for i = 1, #sWork do
+			local w = sWork[i]
+			for v = 1, #visits do
+				local visit = visits[v]
+				if w.t >= visit.first - 30 and w.t <= visit.last + 30 and w.map == visit.map then
+					visit.work = true
+				end
+			end
+			if open and w.t >= open.first - 30 and w.t <= open.last + 30 and w.map == open.map then
+				open.work = true
+			end
+		end
+		local sEvents = entry.events
+		for i = 1, #sEvents do
+			local ev = sEvents[i]
+			chapters[#chapters + 1] = { t = ev.t, map = ev.map, kind = ev.kind }
+		end
+	end
+	closeVisit()
+
+	for i = 1, #visits do
+		local visit = visits[i]
+		if visit.work or (visit.last - visit.first) >= STAY_SECONDS then
+			chapters[#chapters + 1] = { t = visit.first, map = visit.map, kind = "zone" }
 		end
 	end
 	local indoors = self:InstanceSpans(sessions)
@@ -3827,6 +4122,11 @@ function ns.Replay:ClearOverlay()
 	self.lineUsed = 0
 	self.markerUsed = 0
 	self.segmentCount = 0
+	self.tipSession = nil
+	self.tipCount = nil
+	self.tipEvents = nil
+	self.tipMap = nil
+	self.tipOpen = nil
 	self.hoverGen = (self.hoverGen or 0) + 1
 	self:HidePathTip()
 	if self.lines then
@@ -3860,14 +4160,17 @@ function ns.Replay:NearbyZoneMap(when, window)
 	local best, bestDist
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local track = ns.DB:Track(session)
-		for i = 1, #(track.t or {}) do
-			local mapID = track.m[i]
-			if mapID and not self:MapTooWide(mapID) then
-				local at = session.s + (track.t[i] or 0)
-				local dist = math.abs(at - when)
-				if dist <= window and (not bestDist or dist < bestDist) then
-					best, bestDist = mapID, dist
+		local startAt, endAt = SessionSpan(session)
+		if startAt and startAt <= when + window and endAt >= when - window then
+			local track = ns.DB:ReadTrack(session)
+			for i = 1, #(track.t or {}) do
+				local mapID = track.m[i]
+				if mapID and not self:MapTooWide(mapID) then
+					local at = session.s + (track.t[i] or 0)
+					local dist = math.abs(at - when)
+					if dist <= window and (not bestDist or dist < bestDist) then
+						best, bestDist = mapID, dist
+					end
 				end
 			end
 		end
@@ -3928,6 +4231,285 @@ function ns.Replay:FollowPlayhead()
 	self:SnapMapToPlayhead()
 end
 
+function ns.Replay:MapShown()
+	return WorldMapFrame and WorldMapFrame.IsShown and WorldMapFrame:IsShown() and true or false
+end
+
+function ns.Replay:RouteOnMap()
+	return (self.route and self:MapShown()) and true or false
+end
+
+function ns.Replay:NoteTip()
+	local session = ns.DB.session
+	local track = session and ns.DB:LoadedTrack(session)
+	if type(track) ~= "table" or type(track.t) ~= "table" then
+		self.tipSession = nil
+		self.tipCount = nil
+		return
+	end
+	self.tipSession = session.id
+	self.tipCount = #track.t
+	self.tipEvents = track.ek and #track.ek or 0
+	self.tipMap = self.mapID
+	self.tipOpen = true
+end
+
+-- The glance window hides the oldest lines. Free those slots so a new step
+-- can append instead of rebuilding the whole route.
+function ns.Replay:DropFadedSegments()
+	local count = self.segmentCount or 0
+	local segments = self.segments
+	if not segments or count < 2 then
+		return
+	end
+	local ctx = self:FadeContext()
+	local firstKept = 1
+	while firstKept < count do
+		local seg = segments[firstKept]
+		local when = seg and (seg.t2 or seg.t1)
+		if not when or self:SegmentFade(when, ctx) >= 0.03 then
+			break
+		end
+		firstKept = firstKept + 1
+	end
+	if firstKept <= 1 then
+		return
+	end
+	local keptLines, freeLines = {}, {}
+	for i = 1, firstKept - 1 do
+		local line = segments[i] and segments[i].line
+		if line then
+			line:Hide()
+			freeLines[#freeLines + 1] = line
+		end
+	end
+	local write = 0
+	for read = firstKept, count do
+		write = write + 1
+		segments[write] = segments[read]
+		local line = segments[write] and segments[write].line
+		if line then
+			keptLines[#keptLines + 1] = line
+		end
+	end
+	for i = write + 1, count do
+		segments[i] = nil
+	end
+	self.segmentCount = write
+	local pool, seen = {}, {}
+	for i = 1, #keptLines do
+		pool[#pool + 1] = keptLines[i]
+		seen[keptLines[i]] = true
+	end
+	for i = 1, #freeLines do
+		if not seen[freeLines[i]] then
+			pool[#pool + 1] = freeLines[i]
+			seen[freeLines[i]] = true
+		end
+	end
+	local old = self.lines or {}
+	for i = 1, #old do
+		if old[i] and not seen[old[i]] then
+			pool[#pool + 1] = old[i]
+			seen[old[i]] = true
+		end
+	end
+	self.lines = pool
+	self.lineUsed = #keptLines
+end
+
+function ns.Replay:FollowingLiveTail()
+	if self.playing or self.mode == "level" or self:PreviewFullRoute() then
+		return false
+	end
+	local live = ns.DB.session
+	local sessions = self.sessions
+	if not live or not sessions or sessions[#sessions] ~= live then
+		return false
+	end
+	if self:UsingReplayTrail() and self.playhead and self.t1 and math.abs(self.playhead - self.t1) >= 1 then
+		return false
+	end
+	return true
+end
+
+-- One new GPS sample extends the last segment instead of rebuilding the whole route.
+function ns.Replay:ExtendLiveTip()
+	if not self:FollowingLiveTail() or not self:MapShown() then
+		return false
+	end
+	local map = self:EnsureMap()
+	local mapID = map and map.GetMapID and map:GetMapID() or nil
+	if not mapID or mapID ~= self.mapID or mapID ~= self.tipMap then
+		return false
+	end
+	local session = ns.DB.session
+	if not session or self.tipSession ~= session.id or not self.tipCount or (self.segmentCount or 0) < 1 then
+		return false
+	end
+	local track = ns.DB:LoadedTrack(session)
+	if type(track) ~= "table" or type(track.t) ~= "table" then
+		return false
+	end
+	local count = #track.t
+	if count < self.tipCount or (count - self.tipCount) > 8 then
+		return false
+	end
+	local events = track.ek and #track.ek or 0
+	local previousEvents = self.tipEvents or 0
+	if events ~= previousEvents then
+		local since = self.t1 or session.s
+		for i = 1, events do
+			local at = session.s + (track.et[i] or 0)
+			if at >= since - 2 then
+				local kind = track.ek[i]
+				if kind == Kind.INSTANCE_ENTER or kind == Kind.INSTANCE_LEAVE or self:BreaksPath(kind, track.ea and track.ea[i]) then
+					return false
+				end
+			end
+		end
+	end
+	local canvas = self:Canvas()
+	local layer = canvas and canvas:GetWidth() > 0 and self:PathLayer() or nil
+	if not layer then
+		return false
+	end
+	local seen = ns.DB:SessionStop(session) or session.seen
+	if type(seen) == "number" and (not self.t1 or seen > self.t1) then
+		self.t1 = seen
+	end
+	if self:UsingReplayTrail() then
+		self.playhead = self.t1
+	end
+	if (self.segmentCount or 0) >= LINE_CAP - 2 then
+		self:DropFadedSegments()
+	end
+	local anchor = self.segments and self.segments[self.segmentCount]
+	if not anchor then
+		return false
+	end
+	local width, height = layer:GetWidth(), layer:GetHeight()
+	local scale = (canvas and canvas:GetScale()) or 1
+	local ctx = self:FadeContext()
+	local minDist = self.pathMinDist or 0.0015
+	local minDistSq = minDist * minDist
+	local ax, ay, at, amode = anchor.x2, anchor.y2, anchor.t2, anchor.mode
+	local connected = self.tipOpen ~= false
+	if not connected and self.tipX then
+		ax, ay, at, amode = self.tipX, self.tipY, self.tipT, self.tipMode or amode
+	end
+	local skippedInst = ns.GPS and ns.GPS.instance and self:InstanceSkips(ns.GPS.instance)
+	local touched = false
+	if not skippedInst then
+		for i = self.tipCount + 1, count do
+			local t = session.s + (track.t[i] or 0)
+			local px, py = self:Project(track.m[i], (track.x[i] or 0) / ns.COORD_SCALE, (track.y[i] or 0) / ns.COORD_SCALE)
+			local mode = (track.mode and track.mode[i]) or ns.Travel.FOOT
+			local speed = (track.spd and track.spd[i]) or 100
+			local gap = at and (t - at) > ns.CONTINUE_SECONDS
+			if not px or gap then
+				connected = false
+				if px then
+					ax, ay, at, amode = px, py, t, mode
+				end
+			else
+				local dx, dy = px - ax, py - ay
+				local far = ((dx * dx) + (dy * dy)) >= minDistSq
+				local modeChanged = mode ~= amode
+				if connected and not far and not modeChanged then
+					at = t
+				else
+					local breakLine = not connected
+					if self.segmentCount >= LINE_CAP then
+						if breakLine or modeChanged then
+							-- A partial append must not run again on the next sample.
+							self.tipCount = nil
+							return false
+						end
+						local line = anchor.line
+						if line then
+							self:PlaceLine(line, anchor.x1, anchor.y1, px, py, mode, speed, self:SegmentFade(anchor.t1, ctx), width, height, scale)
+						end
+						anchor.x2, anchor.y2, anchor.t2 = px, py, t
+						anchor.mode, anchor.speed, anchor.map = mode, speed, track.m[i]
+						touched = true
+					else
+						local line = self:AcquireLine(layer)
+						if not line then
+							self.tipCount = nil
+							return false
+						end
+						local x1, y1, t1 = ax, ay, at or t
+						local placed = self:PlaceLine(line, x1, y1, px, py, mode, speed, self:SegmentFade(t1, ctx), width, height, scale)
+						self.segmentCount = self.segmentCount + 1
+						local seg = self.segments[self.segmentCount]
+						if not seg then
+							seg = {}
+							self.segments[self.segmentCount] = seg
+						end
+						seg.line = line
+						seg.placed = placed and true or false
+						seg.x1, seg.y1 = x1, y1
+						seg.x2, seg.y2 = px, py
+						seg.t1, seg.t2 = t1, t
+						seg.map = track.m[i]
+						seg.mode = mode
+						seg.speed = speed
+						anchor = seg
+						touched = true
+					end
+					connected = true
+					ax, ay, at, amode = px, py, t, mode
+				end
+			end
+		end
+	end
+	if touched then
+		self.hoverGen = (self.hoverGen or 0) + 1
+	end
+	self.tipOpen = connected
+	if not connected then
+		self.tipX, self.tipY, self.tipT, self.tipMode = ax, ay, at, amode
+	end
+	self.tipCount = count
+	self.tipEvents = events
+	self:RefreshTrailFade()
+	local stance = self:UsingReplayTrail() and self:PlayheadStance() or nil
+	self:UpdateDot(stance)
+	if events ~= previousEvents then
+		self:DrawMarkers(self.sessions or { session }, stance)
+	end
+	if self.frame and self.frame:IsShown() and self.timeText then
+		self:UpdateReadout()
+	end
+	self.dirty = false
+	self.lastRedraw = GetTime()
+	return true
+end
+
+-- Advance the timeline end with the live session without rebuilding the route.
+function ns.Replay:NoteLiveClock()
+	local session = ns.DB.session
+	local sessions = self.sessions
+	if self.playing or self.mode == "level" or not session or not sessions or sessions[#sessions] ~= session then
+		return
+	end
+	local seen = ns.DB:SessionStop(session) or session.seen
+	if type(seen) ~= "number" then
+		return
+	end
+	local follow = self:FollowingLiveTail()
+	if not self.t1 or seen > self.t1 then
+		self.t1 = seen
+	end
+	if follow and self:UsingReplayTrail() then
+		self.playhead = self.t1
+	end
+	if self.frame and self.frame:IsShown() and self.timeText then
+		self:UpdateReadout()
+	end
+end
+
 function ns.Replay:Redraw()
 	if not self.route then
 		self:ClearOverlay()
@@ -3942,9 +4524,11 @@ function ns.Replay:Redraw()
 		return
 	end
 	local sessions = self.sessions or {}
+	local stance = self:UsingReplayTrail() and self:PlayheadStance() or nil
 	self:DrawPath(sessions)
-	self:DrawMarkers(sessions)
-	self:UpdateDot()
+	self:DrawMarkers(sessions, stance)
+	self:UpdateDot(stance)
+	self:NoteTip()
 	self.dirty = false
 	self.lastRedraw = GetTime()
 end
@@ -3956,14 +4540,18 @@ function ns.Replay:OnDataChanged()
 		end
 		return
 	end
-	local mapShown = WorldMapFrame and WorldMapFrame:IsShown()
+	local mapShown = self:MapShown()
 	local panelShown = self.frame and self.frame:IsShown()
 	if not mapShown and not panelShown then
 		self.dirty = true
 		return
 	end
-	if not self.route then
+	if not self:RouteOnMap() then
+		self:NoteLiveClock()
 		self.dirty = true
+		return
+	end
+	if self:ExtendLiveTip() then
 		return
 	end
 	if panelShown and self.mode ~= "current" and self.mode ~= "all" and self.mode ~= "span" then
@@ -3975,12 +4563,7 @@ function ns.Replay:OnDataChanged()
 		return
 	end
 	self:ReloadView()
-	if mapShown then
-		self:Redraw()
-	else
-		self.dirty = false
-		self.lastRedraw = GetTime()
-	end
+	self:Redraw()
 end
 
 function ns.Replay:SetMode(mode, index, alreadyRemembered)
@@ -4709,17 +5292,45 @@ function ns.Replay:DeleteSessionNow(journey, session)
 	ns:Print(string.format(L["Deleted session from %s."], when))
 end
 
+function ns.Replay:ListStamp(sessions)
+	local last = sessions and sessions[#sessions]
+	local seen = last and (ns.DB:SessionStop(last) or last.seen or last.s) or 0
+	return table.concat({
+		tostring(sessions and #sessions or 0),
+		tostring(last and last.id or ""),
+		tostring(math.floor(seen / 5)),
+		tostring(last and last.kills or 0),
+		tostring(last and last.quests or 0),
+		tostring(last and last.el or 0),
+		tostring(last and last.ex or 0),
+		self.mode or "",
+		tostring(self.index or ""),
+		tostring(self.sessionLo or ""),
+		tostring(self.sessionHi or ""),
+		tostring(self.levelLo or ""),
+		tostring(self.levelHi or ""),
+		tostring(ns.DB.viewKey or ""),
+		tostring(self.armedDelete and (self.armedDelete.id or "1") or ""),
+	}, ":")
+end
+
 function ns.Replay:RefreshList()
 	local content = self.listContent
 	if not content then
 		return
 	end
 	if self.mode == "level" then
+		self.listStamp = nil
 		self:RefreshLevelList()
 		return
 	end
 	self.levelListKey = nil
 	local sessions = ns.DB:Sessions()
+	local stamp = self:ListStamp(sessions)
+	if stamp == self.listStamp then
+		return
+	end
+	self.listStamp = stamp
 	if self.armedDelete then
 		local found = false
 		for i = 1, #sessions do
@@ -4983,12 +5594,13 @@ function ns.Replay:OnUpdate(_, elapsed)
 		self:UpdateReadout()
 	end
 	if self.dirty and (GetTime() - (self.lastRedraw or 0)) >= 0.5 then
-		self:ReloadView()
-		if WorldMapFrame and WorldMapFrame:IsShown() then
-			self:Redraw()
-		else
+		if not self:RouteOnMap() then
+			self:NoteLiveClock()
 			self.dirty = false
 			self.lastRedraw = GetTime()
+		elseif not self:ExtendLiveTip() then
+			self:ReloadView()
+			self:Redraw()
 		end
 	end
 	if self.playing and self.t0 then

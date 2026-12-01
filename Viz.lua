@@ -370,7 +370,6 @@ function ns.Viz:Summarize(replay, sessions, entries)
 	local activeJourney
 	local activeCharKey = ""
 	local levelSpans
-	local fingerprint = "-"
 
 	local function zoneRow(mapID)
 		mapID = tonumber(mapID)
@@ -624,25 +623,26 @@ function ns.Viz:Summarize(replay, sessions, entries)
 		return merged
 	end
 
-	-- Stored company endpoints only. An open span's end is the live clock, and
-	-- putting that in the key would throw away every cached session once a second.
-	local function groupFingerprint(journey)
-		local with = journey and journey.with
-		if type(with) ~= "table" then
+	-- Hash only the merged group spans that overlap this session so joining or
+	-- leaving a group today never invalidates cached closed sessions from the past.
+	local function sessionGroupFingerprint(spans, startAt, stopAt)
+		if type(spans) ~= "table" or #spans == 0 or not startAt or not stopAt then
 			return "-"
 		end
-		local parts = {}
-		for name, spans in pairs(with) do
-			if type(spans) == "table" then
-				local bits = { tostring(name), tostring(#spans) }
-				for i = 1, #spans do
-					bits[#bits + 1] = tostring(spans[i])
-				end
-				parts[#parts + 1] = table.concat(bits, ".")
+		local parts
+		for i = 1, #spans do
+			local a, b = spans[i][1], spans[i][2]
+			if a > stopAt then
+				break
+			end
+			if b >= startAt then
+				local ca = a < startAt and startAt or a
+				local cb = b > stopAt and stopAt or b
+				parts = parts or {}
+				parts[#parts + 1] = tostring(ca) .. "-" .. tostring(cb)
 			end
 		end
-		table.sort(parts)
-		return table.concat(parts, "|")
+		return parts and table.concat(parts, ",") or "-"
 	end
 
 	local function pieceKey(session, index, clips)
@@ -655,6 +655,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 				end
 			end
 		end
+		local stop = ns.DB:SessionStop(session) or session.s or 0
 		local bits = {
 			activeCharKey,
 			tostring(session.id or index),
@@ -667,7 +668,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 		for i = 1, #clips do
 			bits[#bits + 1] = tostring(clips[i][1]) .. "-" .. tostring(clips[i][2])
 		end
-		bits[#bits + 1] = fingerprint
+		bits[#bits + 1] = sessionGroupFingerprint(groupSpans, session.s, stop)
 		return table.concat(bits, "|")
 	end
 
@@ -994,7 +995,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			dings = LevelMarks(list, Dings(journey), journey)
 			groupSpans = GroupSpans(journey)
 			levelSpans = levelClip and ns.DB:LevelSpans(journey) or nil
-			fingerprint = groupFingerprint(journey)
+			local liveSession = (journey == ns.DB.record) and ns.DB.session or nil
 			local charRow = {
 				key = item.key,
 				label = item.label or ns.DB:JourneyLabel(journey),
@@ -1005,15 +1006,19 @@ function ns.Viz:Summarize(replay, sessions, entries)
 				local session = list[s]
 				local clips = clipsFor(session)
 				if #clips > 0 then
-					local key = pieceKey(session, s, clips)
-					local entry = self.pieces[key]
 					local built
-					if entry then
-						entry.gen = gen
-						built = entry.piece
-					else
+					if session == liveSession then
 						built = absorb(session, clips)
-						self.pieces[key] = { piece = built, gen = gen }
+					else
+						local key = pieceKey(session, s, clips)
+						local entry = self.pieces[key]
+						if entry then
+							entry.gen = gen
+							built = entry.piece
+						else
+							built = absorb(session, clips)
+							self.pieces[key] = { piece = built, gen = gen }
+						end
 					end
 					mergePiece(built, charRow)
 				end
@@ -1254,7 +1259,6 @@ function ns.Viz:Refresh(sessions)
 					local seenKey = isLive and math.floor(lastSeen / 10) or lastSeen
 					bits[#bits + 1] = info.key .. ":" .. tostring(#list) .. ":" .. tostring(seenKey)
 					if isLive then
-						bits[#bits + 1] = "n" .. tostring(math.floor(ns.DB:Now() / 10))
 						bits[#bits + 1] = "g" .. tostring(ns.DB.eventGen or 0)
 					end
 					entries[#entries + 1] = {
