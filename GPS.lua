@@ -67,7 +67,13 @@ end
 -- UnitIsAFK / IsMounted / UnitOnTaxi can return a secret boolean. `secret and true`
 -- is a boolean test and throws while Zipper is tainted.
 local function PlainBool(value, fallback)
-	if value == nil or (issecretvalue and issecretvalue(value)) then
+	if issecretvalue and issecretvalue(value) then
+		if fallback == nil then
+			return nil
+		end
+		return fallback and true or false
+	end
+	if value == nil then
 		if fallback == nil then
 			return nil
 		end
@@ -1126,8 +1132,8 @@ local function ReadRecapKillingBlow(recapID)
 		return nil, false
 	end
 	local rawGuid = blow.sourceGUID
-	local guidSecret = rawGuid ~= nil and issecretvalue and issecretvalue(rawGuid) or false
-	local sourceGUID = PlainString(rawGuid)
+	local guidSecret = (issecretvalue and issecretvalue(rawGuid)) and true or false
+	local sourceGUID = guidSecret and nil or PlainString(rawGuid)
 	local sourceName = PlainString(blow.sourceName)
 	local spellID = IsPlainNumber(blow.spellId) and blow.spellId or 0
 	return {
@@ -1446,15 +1452,16 @@ function ns.GPS:OnKill(attackerGUID, targetGUID)
 	-- kill-credit event, and it also fires for other people in the party.
 	-- Inside instances Forever marks PARTY_KILL's GUIDs secret
 	-- (SecretWhenUnitIdentityRestricted), so we cannot match attackerGUID to
-	-- the player there; accept secret kills only inside an instance so dungeon
-	-- and raid kills still count without inflating open-world kills.
-	if not attackerGUID then
+	-- the player there; accept secret kills only inside PvE instances so dungeon
+	-- and raid kills still count without inflating open-world or battleground kills.
+	local attackerSecret = (issecretvalue and issecretvalue(attackerGUID)) and true or false
+	if not attackerSecret and not attackerGUID then
 		return
 	end
 	local me = UnitGUID and PlainString(UnitGUID("player")) or nil
-	if issecretvalue and issecretvalue(attackerGUID) then
+	if attackerSecret then
 		self:SyncInstance()
-		if not self.instance then
+		if not self.instance or self.instance == ns.Instance.PVP or self.instance == ns.Instance.ARENA then
 			return
 		end
 	else
@@ -1462,7 +1469,8 @@ function ns.GPS:OnKill(attackerGUID, targetGUID)
 			return
 		end
 	end
-	if targetGUID and issecretvalue and issecretvalue(targetGUID) then
+	local targetSecret = (issecretvalue and issecretvalue(targetGUID)) and true or false
+	if targetSecret then
 		targetGUID = nil
 	end
 	if type(targetGUID) == "string" and targetGUID:sub(1, 7) == "Player-" and targetGUID ~= me then
@@ -1473,6 +1481,12 @@ function ns.GPS:OnKill(attackerGUID, targetGUID)
 			self:MarkOrUnplaced(Kind.PVP_KILL, 0, now)
 			ns.DB:NotePvPKill(targetGUID, info, now, mapID)
 			Notify()
+		end
+		return
+	end
+	if targetSecret and not attackerSecret and self:IsInPvPMatch() then
+		if ns.Config:Enabled("pvp") then
+			self:MarkOrUnplaced(Kind.PVP_KILL, 0)
 		end
 		return
 	end

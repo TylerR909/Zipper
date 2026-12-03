@@ -4157,28 +4157,91 @@ function ns.DB:DuelAt(session, when)
 	return MatchSessionMeta(session and session.duels, when, 5)
 end
 
-function ns.DB:RivalReport(journey)
+function ns.DB:RivalReport(journey, sessions, t0, t1)
 	local out = {}
 	local rivals = type(journey) == "table" and journey.rivals or nil
 	if type(rivals) ~= "table" then
 		return out
 	end
-	for key, row in pairs(rivals) do
-		if type(key) == "string" and type(row) == "table" then
-			local deathsTo = tonumber(row.d) or 0
-			if deathsTo > 0 then
-				local killsOn = tonumber(row.k) or 0
-				out[#out + 1] = {
+	if type(sessions) == "table" then
+		local byKey = {}
+		local function touch(key, entry, isKill)
+			if type(key) ~= "string" or key == "" then
+				return
+			end
+			local stored = rivals[key]
+			if type(stored) ~= "table" or (tonumber(stored.d) or 0) <= 0 then
+				return
+			end
+			local acc = byKey[key]
+			if not acc then
+				acc = {
 					key = key,
-					name = (type(row.n) == "string" and row.n ~= "") and row.n or L["Someone"],
-					classFile = type(row.c) == "string" and row.c or nil,
-					deathsTo = deathsTo,
-					killsOn = killsOn,
-					total = deathsTo + killsOn,
-					lastAt = tonumber(row.lt) or tonumber(row.t) or 0,
-					lastMap = tonumber(row.lm) or tonumber(row.map) or 0,
-					spellID = tonumber(row.sp) or 0,
+					name = (type(stored.n) == "string" and stored.n ~= "") and stored.n
+						or (type(entry.n) == "string" and entry.n ~= "" and entry.n)
+						or L["Someone"],
+					classFile = (type(stored.c) == "string" and stored.c) or (type(entry.c) == "string" and entry.c) or nil,
+					deathsTo = 0,
+					killsOn = 0,
+					total = 0,
+					lastAt = 0,
+					lastMap = tonumber(stored.lm) or tonumber(stored.map) or 0,
+					spellID = tonumber(stored.sp) or 0,
 				}
+				byKey[key] = acc
+				out[#out + 1] = acc
+			end
+			if isKill then
+				acc.killsOn = acc.killsOn + 1
+			else
+				acc.deathsTo = acc.deathsTo + 1
+			end
+			acc.total = acc.deathsTo + acc.killsOn
+			if type(entry.t) == "number" and entry.t > acc.lastAt then
+				acc.lastAt = entry.t
+			end
+		end
+		for s = 1, #sessions do
+			local session = sessions[s]
+			if type(session) == "table" then
+				local killedBy = session.killedBy
+				if type(killedBy) == "table" then
+					for i = 1, #killedBy do
+						local e = killedBy[i]
+						if type(e) == "table" and (not t0 or not t1 or (type(e.t) == "number" and e.t >= t0 and e.t <= t1)) then
+							touch(e.g, e, false)
+						end
+					end
+				end
+				local pvpKills = session.pvpKills
+				if type(pvpKills) == "table" then
+					for i = 1, #pvpKills do
+						local e = pvpKills[i]
+						if type(e) == "table" and (not t0 or not t1 or (type(e.t) == "number" and e.t >= t0 and e.t <= t1)) then
+							touch(e.g, e, true)
+						end
+					end
+				end
+			end
+		end
+	else
+		for key, row in pairs(rivals) do
+			if type(key) == "string" and type(row) == "table" then
+				local deathsTo = tonumber(row.d) or 0
+				if deathsTo > 0 then
+					local killsOn = tonumber(row.k) or 0
+					out[#out + 1] = {
+						key = key,
+						name = (type(row.n) == "string" and row.n ~= "") and row.n or L["Someone"],
+						classFile = type(row.c) == "string" and row.c or nil,
+						deathsTo = deathsTo,
+						killsOn = killsOn,
+						total = deathsTo + killsOn,
+						lastAt = tonumber(row.lt) or tonumber(row.t) or 0,
+						lastMap = tonumber(row.lm) or tonumber(row.map) or 0,
+						spellID = tonumber(row.sp) or 0,
+					}
+				end
 			end
 		end
 	end
@@ -6508,9 +6571,9 @@ end
 local function FormatPvPDetail(pvpKills, duels, matches)
 	local parts = {}
 	if pvpKills == 1 then
-		parts[#parts + 1] = L["1 PvP kill"]
+		parts[#parts + 1] = L["1 kill"]
 	elseif pvpKills > 1 then
-		parts[#parts + 1] = string.format(L["%d PvP kills"], pvpKills)
+		parts[#parts + 1] = string.format(L["%d kills"], pvpKills)
 	end
 	if duels == 1 then
 		parts[#parts + 1] = L["1 duel"]

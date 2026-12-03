@@ -41,7 +41,20 @@ local ELITE_BORDER_R, ELITE_BORDER_G, ELITE_BORDER_B = 1.00, 0.82, 0.20
 local MAP_TYPE_ZONE = (Enum and Enum.UIMapType and Enum.UIMapType.Zone) or 3
 
 local function PlainNumber(value)
-	return type(value) == "number" and not (issecretvalue and issecretvalue(value))
+	if issecretvalue and issecretvalue(value) then
+		return false
+	end
+	return type(value) == "number"
+end
+
+local function PlainBool(value)
+	if issecretvalue and issecretvalue(value) then
+		return nil
+	end
+	if value == nil then
+		return nil
+	end
+	return value and true or false
 end
 
 local function Comma(value)
@@ -2290,7 +2303,7 @@ function ns.Replay:CollectStats(sessions)
 	for i = 1, #companyRows do
 		rows[#rows + 1] = companyRows[i]
 	end
-	local rivalRows = self:RivalRows()
+	local rivalRows = self:RivalRows(sessions)
 	for i = 1, #rivalRows do
 		rows[#rows + 1] = rivalRows[i]
 	end
@@ -2536,15 +2549,13 @@ function ns.Replay:UnitGuid(tooltip, data)
 	local guid
 	if type(data) == "table" and not (issecretvalue and issecretvalue(data)) then
 		local raw = data.guid
-		if raw ~= nil then
-			-- TooltipDataProcessor already gave us the GUID; if it is secret,
-			-- GetDisplayedUnit / GetUnit will see the same secret value, so skip them.
-			if issecretvalue and issecretvalue(raw) then
-				return nil, false
-			end
-			if type(raw) == "string" then
-				guid = raw
-			end
+		-- Check issecretvalue BEFORE any nil/equality compare: tainted code
+		-- throws on comparisons against secret values.
+		if issecretvalue and issecretvalue(raw) then
+			return nil, false
+		end
+		if type(raw) == "string" then
+			guid = raw
 		end
 	end
 	if not guid and TooltipUtil and TooltipUtil.GetDisplayedUnit then
@@ -2636,19 +2647,15 @@ function ns.Replay:PaintUnitRival(tooltip, guid, nonPlayer)
 	if not rival then
 		local unit = self:HoverUnitToken(tooltip)
 		if unit and UnitExists and UnitIsPlayer and UnitName then
-			local exists = UnitExists(unit)
-			if exists and not (issecretvalue and issecretvalue(exists)) then
-				local isPlayer = UnitIsPlayer(unit)
-				if isPlayer and not (issecretvalue and issecretvalue(isPlayer)) then
-					local isSelf = UnitIsUnit and UnitIsUnit(unit, "player")
-					if not (isSelf and not (issecretvalue and issecretvalue(isSelf))) then
-						local first, second = UnitName(unit)
-						if type(first) == "string" and not (issecretvalue and issecretvalue(first)) and first ~= "" then
-							if type(second) ~= "string" or (issecretvalue and issecretvalue(second)) then
-								second = nil
-							end
-							rival = ns.DB:RivalByName(journey, first, second)
+			if PlainBool(UnitExists(unit)) == true and PlainBool(UnitIsPlayer(unit)) == true then
+				local isSelf = UnitIsUnit and PlainBool(UnitIsUnit(unit, "player"))
+				if isSelf ~= true then
+					local first, second = UnitName(unit)
+					if not (issecretvalue and issecretvalue(first)) and type(first) == "string" and first ~= "" then
+						if (issecretvalue and issecretvalue(second)) or type(second) ~= "string" then
+							second = nil
 						end
+						rival = ns.DB:RivalByName(journey, first, second)
 					end
 				end
 			end
@@ -2713,8 +2720,17 @@ function ns.Replay:EnsureUnitTip()
 	end
 end
 
-function ns.Replay:RivalRows()
-	local report = ns.DB:RivalReport(ns.DB.char)
+function ns.Replay:RivalRows(sessions)
+	local report
+	if self.mode == "all" or type(sessions) ~= "table" then
+		report = ns.DB:RivalReport(ns.DB.char)
+	else
+		local t0, t1
+		if self.mode == "level" and self.levelLo and self.t0 and self.t1 then
+			t0, t1 = self.t0, self.t1
+		end
+		report = ns.DB:RivalReport(ns.DB.char, sessions, t0, t1)
+	end
 	if #report == 0 then
 		return {}
 	end
