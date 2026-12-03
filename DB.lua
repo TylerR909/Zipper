@@ -3594,6 +3594,62 @@ function ns.DB:ReadInstance(extra)
 	return extra % self.INSTANCE_ID_MUL, math.floor(extra / self.INSTANCE_ID_MUL)
 end
 
+-- Sparse per-session raid lockout record ({ t, m = instanceID, l = lockoutKey }).
+-- Normal 5-man dungeons never create a lockout, so session.lockouts stays nil there.
+function ns.DB:NoteRaidLockout(instanceID, lockoutKey, now)
+	local session = self.session
+	if not session or type(instanceID) ~= "number" or instanceID <= 0 then
+		return false
+	end
+	if type(lockoutKey) ~= "string" or lockoutKey == "" then
+		return false
+	end
+	now = type(now) == "number" and now or self:Now()
+	local list = session.lockouts
+	if type(list) ~= "table" then
+		list = {}
+		session.lockouts = list
+	end
+	for i = 1, #list do
+		local row = list[i]
+		if type(row) == "table" and row.m == instanceID and row.l == lockoutKey then
+			return false
+		end
+	end
+	list[#list + 1] = { t = now, m = instanceID, l = lockoutKey }
+	self.eventGen = (self.eventGen or 0) + 1
+	return true
+end
+
+-- Patch an open live INSTANCE_ENTER whose instanceID arrived late (0 -> real ID).
+function ns.DB:UpdateOpenInstanceExtra(extra)
+	local session = self.session
+	if not session or type(extra) ~= "number" or extra <= 0 then
+		return false
+	end
+	local track = self:LoadedTrack(session)
+	if type(track) ~= "table" or type(track.ek) ~= "table" or type(track.ea) ~= "table" then
+		return false
+	end
+	local Kind = ns.Kind
+	for i = #track.ek, 1, -1 do
+		local kind = track.ek[i]
+		if kind == Kind.INSTANCE_LEAVE then
+			return false
+		elseif kind == Kind.INSTANCE_ENTER then
+			local curType, curID = self:ReadInstance(track.ea[i])
+			local newType, newID = self:ReadInstance(extra)
+			if curType == newType and curID == 0 and newID > 0 then
+				track.ea[i] = extra
+				self.eventGen = (self.eventGen or 0) + 1
+				return true
+			end
+			return false
+		end
+	end
+	return false
+end
+
 function ns.DB:NoteSummoner(name, now)
 	local session = self.session
 	if not session or type(name) ~= "string" or name == "" or type(now) ~= "number" then
@@ -4157,12 +4213,29 @@ function ns.DB:DuelAt(session, when)
 	return MatchSessionMeta(session and session.duels, when, 5)
 end
 
-function ns.DB:RivalReport(journey, sessions, t0, t1)
+local function TimeInClipList(clips, when)
+	if type(when) ~= "number" then
+		return false
+	end
+	for i = 1, #clips do
+		local c = clips[i]
+		if when < c[1] then
+			return false
+		end
+		if when <= c[2] then
+			return true
+		end
+	end
+	return false
+end
+
+function ns.DB:RivalReport(journey, sessions, t0, t1, clips)
 	local out = {}
 	local rivals = type(journey) == "table" and journey.rivals or nil
 	if type(rivals) ~= "table" then
 		return out
 	end
+	local hasClips = type(clips) == "table" and #clips > 0
 	if type(sessions) == "table" then
 		local byKey = {}
 		local function touch(key, entry, isKill)
@@ -4201,6 +4274,15 @@ function ns.DB:RivalReport(journey, sessions, t0, t1)
 				acc.lastAt = entry.t
 			end
 		end
+		local function eventInWindow(e)
+			if type(e) ~= "table" then
+				return false
+			end
+			if hasClips then
+				return TimeInClipList(clips, e.t)
+			end
+			return not t0 or not t1 or (type(e.t) == "number" and e.t >= t0 and e.t <= t1)
+		end
 		for s = 1, #sessions do
 			local session = sessions[s]
 			if type(session) == "table" then
@@ -4208,7 +4290,7 @@ function ns.DB:RivalReport(journey, sessions, t0, t1)
 				if type(killedBy) == "table" then
 					for i = 1, #killedBy do
 						local e = killedBy[i]
-						if type(e) == "table" and (not t0 or not t1 or (type(e.t) == "number" and e.t >= t0 and e.t <= t1)) then
+						if eventInWindow(e) then
 							touch(e.g, e, false)
 						end
 					end
@@ -4217,7 +4299,7 @@ function ns.DB:RivalReport(journey, sessions, t0, t1)
 				if type(pvpKills) == "table" then
 					for i = 1, #pvpKills do
 						local e = pvpKills[i]
-						if type(e) == "table" and (not t0 or not t1 or (type(e.t) == "number" and e.t >= t0 and e.t <= t1)) then
+						if eventInWindow(e) then
 							touch(e.g, e, true)
 						end
 					end
@@ -5657,12 +5739,44 @@ end
 
 local sessionCompanyCache = setmetatable({}, { __mode = "k" })
 
-function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
+local function ClipsForWindow(clips, startAt, stopAt)
+	local out = {}
+	for i = 1, #clips do
+		local a, b = clips[i][1], clips[i][2]
+		if a > stopAt then
+			break
+		end
+		if b > startAt then
+			local ca = a < startAt and startAt or a
+			local cb = b > stopAt and stopAt or b
+			if cb > ca then
+				out[#out + 1] = ca
+				out[#out + 1] = cb
+			end
+		end
+	end
+	return out
+end
+
+local function TimeInFlatClips(flat, when)
+	for i = 1, #flat, 2 do
+		if when < flat[i] then
+			return false
+		end
+		if when <= flat[i + 1] then
+			return true
+		end
+	end
+	return false
+end
+
+function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid, clips)
 	local list = {}
 	local with = journey and journey.with
 	if type(journey) ~= "table" or type(with) ~= "table" or type(sessions) ~= "table" then
 		return list
 	end
+	local hasClips = type(clips) == "table" and #clips > 0
 	local people = ZipperDB and ZipperDB.people or {}
 	local liveEnd = CompanyLiveEnd(self, journey)
 	local rows = {}
@@ -5724,14 +5838,22 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 	for i = 1, #sessions do
 		local session = sessions[i]
 		local startAt, stopAt = CompanyWindow(self, journey, session, t0, t1, liveEnd)
-		if startAt and (not maxSpanT or startAt <= maxSpanT) and (not minSpanT or stopAt >= minSpanT) then
+		local sClips = (hasClips and startAt) and ClipsForWindow(clips, startAt, stopAt) or nil
+		if startAt and (not hasClips or #sClips > 0) and (not maxSpanT or startAt <= maxSpanT) and (not minSpanT or stopAt >= minSpanT) then
 			local activeRows = {}
 			for _, row in pairs(rows) do
-				local overlap = SpanOverlap(row.spans, startAt, stopAt, liveEnd)
+				local overlap = 0
+				if hasClips then
+					for c = 1, #sClips, 2 do
+						overlap = overlap + SpanOverlap(row.spans, sClips[c], sClips[c + 1], liveEnd)
+					end
+				else
+					overlap = SpanOverlap(row.spans, startAt, stopAt, liveEnd)
+				end
 				if overlap > 0 then
 					row.seconds = row.seconds + overlap
 					activeRows[#activeRows + 1] = row
-				else
+				elseif not hasClips then
 					local spans = row.spans
 					for s = 1, #spans, 2 do
 						local left = spans[s]
@@ -5791,7 +5913,7 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 								built[#built + 1] = when
 								built[#built + 1] = kind
 								built[#built + 1] = flags
-							elseif when >= startAt and when <= stopAt then
+							elseif when >= startAt and when <= stopAt and (not hasClips or TimeInFlatClips(sClips, when)) then
 								for r = 1, #activeRows do
 									local row = activeRows[r]
 									if SpanCovers(row.spans, when, liveEnd) then
@@ -5830,7 +5952,7 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 						if when > stopAt then
 							break
 						end
-						if when >= startAt then
+						if when >= startAt and (not hasClips or TimeInFlatClips(sClips, when)) then
 							local kind = events[e + 1]
 							local flags = events[e + 2]
 							for r = 1, #activeRows do
@@ -5871,6 +5993,9 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 		if when and type(t1) == "number" and when > t1 then
 			when = nil
 		end
+		if when and hasClips and not TimeInClipList(clips, when) then
+			when = nil
+		end
 		if when then
 			for _, row in pairs(rows) do
 				if SpanCovers(row.spans, when, liveEnd) then
@@ -5894,11 +6019,15 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 		end
 		row.metName = nil
 		local earnedHere = type(row.earned) == "number"
-		if earnedHere and type(t0) == "number" and row.earned < t0 then
-			earnedHere = false
-		end
-		if earnedHere and type(t1) == "number" and row.earned > t1 then
-			earnedHere = false
+		if earnedHere and hasClips then
+			earnedHere = TimeInClipList(clips, row.earned)
+		else
+			if earnedHere and type(t0) == "number" and row.earned < t0 then
+				earnedHere = false
+			end
+			if earnedHere and type(t1) == "number" and row.earned > t1 then
+				earnedHere = false
+			end
 		end
 		row.earned = nil
 		if earnedHere or row.seconds >= 1 or row.quests > 0 or row.accepts > 0 or row.kills > 0 or row.bosses > 0 or row.deaths > 0 or row.dungeons > 0 or row.raids > 0 then

@@ -780,6 +780,66 @@ function ns.GPS:ReconcileInstance()
 	elseif not inst and openHere then
 		self:MarkAny(Kind.INSTANCE_LEAVE, doorExtra)
 	end
+	if inst == ns.Instance.RAID then
+		self:RequestRaidLockout()
+	end
+end
+
+function ns.GPS:RequestRaidLockout(delay)
+	if self.instance ~= ns.Instance.RAID or not RequestRaidInfo then
+		return
+	end
+	local now = GetTime and GetTime() or 0
+	if not delay and self.lastRaidInfoAt and (now - self.lastRaidInfoAt) < 10 then
+		return
+	end
+	local function ask()
+		if not self.active or self.instance ~= ns.Instance.RAID then
+			return
+		end
+		self.lastRaidInfoAt = GetTime and GetTime() or 0
+		RequestRaidInfo()
+	end
+	if delay and C_Timer and C_Timer.After then
+		C_Timer.After(delay, ask)
+	else
+		ask()
+	end
+end
+
+function ns.GPS:SyncRaidLockout()
+	if self.instance ~= ns.Instance.RAID or not GetInstanceInfo or not GetNumSavedInstances or not GetSavedInstanceInfo then
+		return
+	end
+	local instName, _, difficultyID, _, _, _, _, instanceID = GetInstanceInfo()
+	if not IsPlainNumber(instanceID) or instanceID <= 0 then
+		return
+	end
+	if not IsPlainNumber(difficultyID) or difficultyID <= 0 then
+		difficultyID = nil
+	end
+	instName = PlainString(instName)
+	local count = GetNumSavedInstances()
+	if not IsPlainNumber(count) or count <= 0 then
+		return
+	end
+	for i = 1, count do
+		local savedName, lockoutId, _, savedDiff, locked, _, mostSig, _, _, _, _, _, _, savedMapID = GetSavedInstanceInfo(i)
+		if PlainBool(locked, false) and IsPlainNumber(lockoutId) and lockoutId > 0 then
+			local mapMatched = (IsPlainNumber(savedMapID) and savedMapID == instanceID)
+				or (not IsPlainNumber(savedMapID) and instName and PlainString(savedName) == instName)
+			local diffMatched = not difficultyID or not IsPlainNumber(savedDiff) or savedDiff <= 0 or savedDiff == difficultyID
+			if mapMatched and diffMatched then
+				local key = (IsPlainNumber(mostSig) and mostSig > 0)
+					and (tostring(mostSig) .. ":" .. tostring(lockoutId))
+					or tostring(lockoutId)
+				if ns.DB:NoteRaidLockout(instanceID, key, ns.DB:Now()) then
+					Notify()
+				end
+				return
+			end
+		end
+	end
 end
 
 function ns.GPS:SyncInstance()
@@ -800,6 +860,12 @@ function ns.GPS:SyncInstance()
 		end
 		if prevID == 0 then
 			self.instanceExtra = extra
+			if ns.DB:UpdateOpenInstanceExtra(extra) then
+				Notify()
+			end
+			if inst == ns.Instance.RAID then
+				self:RequestRaidLockout()
+			end
 			return
 		end
 	end
@@ -814,6 +880,9 @@ function ns.GPS:SyncInstance()
 	end
 	if inst then
 		self:MarkAny(Kind.INSTANCE_ENTER, self.instanceExtra)
+		if inst == ns.Instance.RAID then
+			self:RequestRaidLockout(1)
+		end
 	end
 end
 
@@ -837,6 +906,9 @@ function ns.GPS:OnBossKill(encounterID)
 	self.lastBossID = encounterID
 	self.lastBossAt = now
 	self:MarkOrUnplaced(Kind.BOSS, encounterID)
+	if self.instance == ns.Instance.RAID then
+		self:RequestRaidLockout(1.5)
+	end
 end
 
 function ns.GPS:SyncTaxi()
@@ -1750,6 +1822,7 @@ function ns.GPS:EnsureEvents()
 	add("PARTY_KILL")
 	add("BOSS_KILL")
 	add("ENCOUNTER_END")
+	add("UPDATE_INSTANCE_INFO")
 	add("PLAYER_PVP_KILLS_CHANGED")
 	add("PVP_MATCH_COMPLETE")
 	add("DUEL_REQUESTED")
@@ -1935,6 +2008,8 @@ function ns.GPS:OnEvent(event, ...)
 		if IsPlainNumber(success) and success == 1 then
 			self:OnBossKill(encounterID)
 		end
+	elseif event == "UPDATE_INSTANCE_INFO" then
+		self:SyncRaidLockout()
 	elseif event == "PLAYER_PVP_KILLS_CHANGED" then
 		self:SyncHK()
 	elseif event == "PVP_MATCH_COMPLETE" then

@@ -335,6 +335,10 @@ function ns.Viz:Summarize(replay, sessions, entries)
 	if type(entries) ~= "table" then
 		local singleKey = ns.DB.viewKey or ns.DB.playerKey or "char"
 		local singleJourney = ns.DB.char
+		local runClips
+		if replay.mode == "run" and replay.runLo and ns.Runs then
+			runClips = select(1, ns.Runs:SelectionSegments(singleJourney, replay.runLo, replay.runHi))
+		end
 		entries = {
 			{
 				key = singleKey,
@@ -343,6 +347,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 				journey = singleJourney,
 				sessions = sessions,
 				levelClip = (replay.mode == "level" and replay.levelLo and replay.t0 and replay.t1) and true or false,
+				runClips = runClips,
 			},
 		}
 	end
@@ -368,6 +373,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 	local dings = {}
 	local groupSpans = {}
 	local levelClip = false
+	local runClips = nil
 	local activeJourney
 	local activeCharKey = ""
 	local levelSpans
@@ -608,6 +614,9 @@ function ns.Viz:Summarize(replay, sessions, entries)
 
 	local function clipsFor(session)
 		local stop = ns.DB:SessionStop(session) or session.s
+		if runClips then
+			return ns.Runs and ns.Runs:ClipsForSession(runClips, session) or {}
+		end
 		if not levelClip then
 			if stop > session.s then
 				return { { session.s, stop } }
@@ -977,10 +986,6 @@ function ns.Viz:Summarize(replay, sessions, entries)
 				local spIdx = 1
 				local spCount = #instSpans
 				local function addZoneSeconds(mapID, startT, endT)
-					local row = zoneRow(mapID)
-					if not row then
-						return
-					end
 					local a, spanEnd = Overlap(startT, endT, clip0, clip1)
 					if not a then
 						return
@@ -988,22 +993,29 @@ function ns.Viz:Summarize(replay, sessions, entries)
 					while spIdx <= spCount and instSpans[spIdx + 1] <= a do
 						spIdx = spIdx + 2
 					end
+					local add = 0
 					local j = spIdx
 					while j <= spCount and instSpans[j] < spanEnd do
 						local s0, s1 = instSpans[j], instSpans[j + 1]
 						if s0 > a then
-							row.seconds = row.seconds + (s0 - a)
+							add = add + (s0 - a)
 						end
 						if s1 > a then
 							a = s1
 						end
 						if a >= spanEnd then
-							return
+							break
 						end
 						j = j + 2
 					end
 					if a < spanEnd then
-						row.seconds = row.seconds + (spanEnd - a)
+						add = add + (spanEnd - a)
+					end
+					if add > 0 then
+						local row = zoneRow(mapID)
+						if row then
+							row.seconds = row.seconds + add
+						end
 					end
 				end
 				local sampleCount = #track.t
@@ -1020,7 +1032,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 				end
 			end
 		end
-		if #clips > 0 then
+		if #clips > 0 and not runClips then
 			if type(session.xpBy) == "table" then
 				local lo = levelClip and replay.levelLo or nil
 				local hi = levelClip and (replay.levelHi or lo) or nil
@@ -1049,7 +1061,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 				piece.olderXP = true
 			end
 		end
-		if not levelClip then
+		if not levelClip and not runClips then
 			local missing = (session.kills or 0) - killEvents
 			if missing > 0 then
 				piece.unplacedKills = missing
@@ -1075,6 +1087,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			activeJourney = journey
 			activeCharKey = tostring(item.key or e)
 			levelClip = item.levelClip and true or false
+			runClips = item.runClips
 			dings = LevelMarks(list, Dings(journey), journey)
 			groupSpans = GroupSpans(journey)
 			levelSpans = levelClip and ns.DB:LevelSpans(journey) or nil

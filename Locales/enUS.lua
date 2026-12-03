@@ -482,6 +482,16 @@ S("%.2f MB")
 S("%dh %dm")
 S("%dm %02ds")
 S("%ds")
+S("Runs")
+S("Pick a run to inspect it. Shift-click a second run for a range.")
+S("No dungeon or raid runs recorded yet.")
+S("%d runs selected.")
+S("All runs on this character (1 run).")
+S("All runs on this character (%d runs).")
+S("Lockout")
+S("Entries")
+S("Bosses")
+S("Shift-click to select a range.")
 
 -- NewLocale returns a write-only proxy. Reading a key on it asserts.
 -- Later files need the real table, which is what GetLocale hands back.

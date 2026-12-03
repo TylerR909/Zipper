@@ -1436,8 +1436,12 @@ function ns.Replay:DrawMarkers(sessions, stance)
 						local spec = ns.EventSpec and ns.EventSpec[kind]
 						local when = sessStart + (track.et[i] or 0)
 						local spanEnd = spec and spec.shape == "span" and track.ea[i] == 1
-						local outside = self.mode == "level" and self.t0
-							and (when < self.t0 - 1.5 or when > ((self.t1 or when) + 1.5))
+						local outside = false
+						if self.mode == "level" and self.t0 then
+							outside = when < self.t0 - 1.5 or when > ((self.t1 or when) + 1.5)
+						elseif self.mode == "run" and self.runClips and ns.Runs then
+							outside = not ns.Runs:TimeInClips(self.runClips, when)
+						end
 						if spec and spec.pip and not spanEnd and not outside then
 							local fade = self:SegmentFade(when, ctx)
 							if fade > 0 then
@@ -1856,14 +1860,17 @@ function ns.Replay:CollectStats(sessions)
 	local scale = ns.COORD_SCALE
 	local live = ns.DB.session
 	local isLevelClip = (self.mode == "level" and self.levelLo and self.t0 and self.t1) and true or false
+	local runClips = (self.mode == "run" and type(self.runClips) == "table" and #self.runClips > 0 and ns.Runs) and self.runClips or nil
+	local isRunClip = runClips ~= nil
+	local isClip = isLevelClip or isRunClip
 	for s = 1, #sessions do
 		local session = sessions[s]
 		local fullEnd = ns.DB:SessionStop(session) or session.s
 		local endT = fullEnd
-		if self.mode == "level" and self.t1 and self.t1 < endT then
+		if isLevelClip and self.t1 and self.t1 < endT then
 			endT = self.t1
 		end
-		if not isLevelClip then
+		if not isClip then
 			if fullEnd > session.s then
 				recorded = recorded + (fullEnd - session.s)
 			end
@@ -1876,7 +1883,7 @@ function ns.Replay:CollectStats(sessions)
 		end
 		local pts, evs = ns.DB:TrackCounts(session)
 		local rgen = ns.DB:TrackGen(session)
-		local cached = (session ~= live) and statsSessionCache[session]
+		local cached = (session ~= live and not isRunClip) and statsSessionCache[session]
 		local cacheHit = cached
 			and cached.pts == pts
 			and cached.evs == evs
@@ -1888,7 +1895,7 @@ function ns.Replay:CollectStats(sessions)
 				and fullEnd <= self.t1
 			))
 		if cacheHit then
-			if isLevelClip then
+			if isClip then
 				kills = kills + (cached.kills or 0)
 				turnins = turnins + (cached.turnins or 0)
 			end
@@ -1948,14 +1955,16 @@ function ns.Replay:CollectStats(sessions)
 			local sZones = {}
 			local sEntered, sInside = {}, {}
 			local sMinT, sMaxT
-			local anyClipped = isLevelClip and (fullEnd > self.t1) or false
+			local anyClipped = isRunClip or (isLevelClip and (fullEnd > self.t1)) or false
 			local track = self:PeekReplayTrack(session, nil, true) or ns.DB:ReadTrack(session)
-			local sSamples = #track.t
+			local rawSamples = #track.t
+			local sSamples = 0
 			local modes = track.mode
-			if not modes or #modes < sSamples then
+			if not modes or #modes < rawSamples then
 				modes = self:InferModes(track)
 			end
-			for i = 1, sSamples do
+			local prevInClip = false
+			for i = 1, rawSamples do
 				local sampleT = session.s + (track.t[i] or 0)
 				if not sMinT or sampleT < sMinT then
 					sMinT = sampleT
@@ -1963,11 +1972,16 @@ function ns.Replay:CollectStats(sessions)
 				if not sMaxT or sampleT > sMaxT then
 					sMaxT = sampleT
 				end
-				if isLevelClip and (sampleT < self.t0 or sampleT > self.t1) then
+				if isRunClip then
+					if not ns.Runs:TimeInClips(runClips, sampleT) then
+						sampleT = nil
+					end
+				elseif isLevelClip and (sampleT < self.t0 or sampleT > self.t1) then
 					anyClipped = true
 					sampleT = nil
 				end
 				if sampleT then
+					sSamples = sSamples + 1
 					local mapID = track.m[i]
 					if mapID then
 						sZones[mapID] = true
@@ -1976,7 +1990,7 @@ function ns.Replay:CollectStats(sessions)
 					if PlainNumber(spd) and spd > sMaxSpeed then
 						sMaxSpeed = spd
 					end
-					if i > 1 and mapID and mapID == track.m[i - 1] then
+					if i > 1 and prevInClip and mapID and mapID == track.m[i - 1] then
 						local dt = (track.t[i] or 0) - (track.t[i - 1] or 0)
 						if dt > 0 and dt <= TRAVEL_GAP then
 							local mode = modes[i] or ns.Travel.FOOT
@@ -2008,8 +2022,41 @@ function ns.Replay:CollectStats(sessions)
 						end
 					end
 				end
+				prevInClip = sampleT ~= nil
 			end
 			local afkStart, idleStart, instStart, instType, campStart, sleepStart
+			local function spanOverlap(startT, stopT)
+				if not startT or not stopT or stopT <= startT then
+					return 0
+				end
+				if isRunClip then
+					return ns.Runs:OverlapClips(runClips, startT, stopT)
+				end
+				return stopT - startT
+			end
+			local function restOverlap(startT, stopT)
+				if not startT or not stopT or stopT <= startT then
+					return 0
+				end
+				if not isRunClip then
+					return self:RestStillSeconds(track, modes, session.s, startT, stopT)
+				end
+				local total = 0
+				for c = 1, #runClips do
+					local a, b = runClips[c][1], runClips[c][2]
+					if a >= stopT then
+						break
+					end
+					if b > startT then
+						local ca = a < startT and startT or a
+						local cb = b > stopT and stopT or b
+						if cb > ca then
+							total = total + self:RestStillSeconds(track, modes, session.s, ca, cb)
+						end
+					end
+				end
+				return total
+			end
 			for i = 1, #(track.ek or {}) do
 				local kind = track.ek[i]
 				local t = session.s + (track.et[i] or 0)
@@ -2020,98 +2067,104 @@ function ns.Replay:CollectStats(sessions)
 				if not sMaxT or t > sMaxT then
 					sMaxT = t
 				end
-				if isLevelClip and (t < self.t0 or t > self.t1) then
+				local pointIn = true
+				if isRunClip then
+					pointIn = ns.Runs:TimeInClips(runClips, t)
+				elseif isLevelClip and (t < self.t0 or t > self.t1) then
 					anyClipped = true
 					kind = nil
 				end
-				if kind == Kind.KILL then
-					sKills = sKills + 1
-				elseif kind == Kind.QUEST_TURNIN then
-					sTurnins = sTurnins + 1
-				elseif kind == Kind.AFK_START then
+				if kind == Kind.AFK_START then
 					afkStart = t
 				elseif kind == Kind.AFK_END and afkStart then
-					if t > afkStart then
-						sAfk = sAfk + (t - afkStart)
-					end
+					sAfk = sAfk + spanOverlap(afkStart, t)
 					afkStart = nil
 				elseif kind == Kind.IDLE and (not extra or extra == 0) then
 					idleStart = t
 				elseif kind == Kind.IDLE and extra == 1 and idleStart then
-					if t > idleStart then
-						sIdle = sIdle + (t - idleStart)
-					end
+					sIdle = sIdle + spanOverlap(idleStart, t)
 					idleStart = nil
 				elseif kind == Kind.CAMP and (not extra or extra == 0) then
 					campStart = t
 				elseif kind == Kind.CAMP and extra == 1 and campStart then
-					sCamp = sCamp + self:RestStillSeconds(track, modes, session.s, campStart, t)
+					sCamp = sCamp + restOverlap(campStart, t)
 					campStart = nil
 				elseif kind == Kind.SLEEP and (not extra or extra == 0) then
 					sleepStart = t
 				elseif kind == Kind.SLEEP and extra == 1 and sleepStart then
-					sSlept = sSlept + self:RestStillSeconds(track, modes, session.s, sleepStart, t)
+					sSlept = sSlept + restOverlap(sleepStart, t)
 					sleepStart = nil
 				elseif kind == Kind.INSTANCE_ENTER then
+					if instStart and inside[instType] then
+						sInside[instType] = (sInside[instType] or 0) + spanOverlap(instStart, t)
+					end
 					instStart = t
 					instType = ns.DB:ReadInstance(extra)
 					if not entered[instType] then
 						instType = ns.Instance.OTHER
 					end
-					sEntered[instType] = (sEntered[instType] or 0) + 1
+					if pointIn then
+						sEntered[instType] = (sEntered[instType] or 0) + 1
+					end
 				elseif kind == Kind.INSTANCE_LEAVE and instStart then
-					if t > instStart and inside[instType] then
-						sInside[instType] = (sInside[instType] or 0) + (t - instStart)
+					if inside[instType] then
+						sInside[instType] = (sInside[instType] or 0) + spanOverlap(instStart, t)
 					end
 					instStart, instType = nil, nil
-				elseif kind == Kind.QUEST_ACCEPT then
-					sAccepts = sAccepts + 1
-				elseif kind == Kind.BOSS then
-					sBosses = sBosses + 1
-				elseif kind == Kind.DEATH then
-					sDeaths = sDeaths + 1
-				elseif kind == Kind.SUMMON and (not extra or extra == 0) then
-					sSummons = sSummons + 1
-				elseif kind == Kind.PORTAL then
-					sPortals = sPortals + 1
-				elseif kind == Kind.TRAINER then
-					sTrainers = sTrainers + 1
-				elseif kind == Kind.HEARTH then
-					sHearths = sHearths + 1
-				elseif kind == Kind.FLIGHT_START then
-					sFlights = sFlights + 1
-				elseif kind == Kind.MOUNT then
-					sMounts = sMounts + 1
-				elseif kind == Kind.ZONE then
-					sZoneChanges = sZoneChanges + 1
-				elseif kind == Kind.PVP_KILL then
-					sPvPKills = sPvPKills + 1
-				elseif kind == Kind.DUEL then
-					sDuels = sDuels + 1
-					local raw = tonumber(extra) or 0
-					local makgora = ns.Duel and ns.Duel.MAKGORA or 4
-					local res = raw >= makgora and (raw - makgora) or raw
-					if res == (ns.Duel and ns.Duel.WIN or 1) then
-						sDuelWins = sDuelWins + 1
-					elseif res == (ns.Duel and ns.Duel.LOSS or 2) then
-						sDuelLosses = sDuelLosses + 1
+				elseif pointIn then
+					if kind == Kind.KILL then
+						sKills = sKills + 1
+					elseif kind == Kind.QUEST_TURNIN then
+						sTurnins = sTurnins + 1
+					elseif kind == Kind.QUEST_ACCEPT then
+						sAccepts = sAccepts + 1
+					elseif kind == Kind.BOSS then
+						sBosses = sBosses + 1
+					elseif kind == Kind.DEATH then
+						sDeaths = sDeaths + 1
+					elseif kind == Kind.SUMMON and (not extra or extra == 0) then
+						sSummons = sSummons + 1
+					elseif kind == Kind.PORTAL then
+						sPortals = sPortals + 1
+					elseif kind == Kind.TRAINER then
+						sTrainers = sTrainers + 1
+					elseif kind == Kind.HEARTH then
+						sHearths = sHearths + 1
+					elseif kind == Kind.FLIGHT_START then
+						sFlights = sFlights + 1
+					elseif kind == Kind.MOUNT then
+						sMounts = sMounts + 1
+					elseif kind == Kind.ZONE then
+						sZoneChanges = sZoneChanges + 1
+					elseif kind == Kind.PVP_KILL then
+						sPvPKills = sPvPKills + 1
+					elseif kind == Kind.DUEL then
+						sDuels = sDuels + 1
+						local raw = tonumber(extra) or 0
+						local makgora = ns.Duel and ns.Duel.MAKGORA or 4
+						local res = raw >= makgora and (raw - makgora) or raw
+						if res == (ns.Duel and ns.Duel.WIN or 1) then
+							sDuelWins = sDuelWins + 1
+						elseif res == (ns.Duel and ns.Duel.LOSS or 2) then
+							sDuelLosses = sDuelLosses + 1
+						end
 					end
 				end
 			end
 			if afkStart and endT > afkStart then
-				sAfk = sAfk + (endT - afkStart)
+				sAfk = sAfk + spanOverlap(afkStart, endT)
 			end
 			if idleStart and endT > idleStart then
-				sIdle = sIdle + (endT - idleStart)
+				sIdle = sIdle + spanOverlap(idleStart, endT)
 			end
 			if campStart and endT > campStart then
-				sCamp = sCamp + self:RestStillSeconds(track, modes, session.s, campStart, endT)
+				sCamp = sCamp + restOverlap(campStart, endT)
 			end
 			if sleepStart and endT > sleepStart then
-				sSlept = sSlept + self:RestStillSeconds(track, modes, session.s, sleepStart, endT)
+				sSlept = sSlept + restOverlap(sleepStart, endT)
 			end
 			if instStart and endT > instStart and inside[instType] then
-				sInside[instType] = (sInside[instType] or 0) + (endT - instStart)
+				sInside[instType] = (sInside[instType] or 0) + spanOverlap(instStart, endT)
 			end
 			if session ~= live and not anyClipped then
 				statsSessionCache[session] = {
@@ -2157,7 +2210,7 @@ function ns.Replay:CollectStats(sessions)
 					inside = sInside,
 				}
 			end
-			if isLevelClip then
+			if isClip then
 				kills = kills + sKills
 				turnins = turnins + sTurnins
 			end
@@ -2211,6 +2264,8 @@ function ns.Replay:CollectStats(sessions)
 	if self.mode == "level" and self.levelLo then
 		recorded = self:LevelSeconds(self.levelLo, self.levelHi)
 		levels = self:LevelsGainedInSelection()
+	elseif isRunClip then
+		recorded = self.runSeconds or 0
 	end
 	local function yards(value)
 		if not yardsKnown then
@@ -2725,11 +2780,13 @@ function ns.Replay:RivalRows(sessions)
 	if self.mode == "all" or type(sessions) ~= "table" then
 		report = ns.DB:RivalReport(ns.DB.char)
 	else
-		local t0, t1
+		local t0, t1, clips
 		if self.mode == "level" and self.levelLo and self.t0 and self.t1 then
 			t0, t1 = self.t0, self.t1
+		elseif self.mode == "run" and self.runLo and self.runClips and #self.runClips > 0 then
+			t0, t1, clips = self.t0, self.t1, self.runClips
 		end
-		report = ns.DB:RivalReport(ns.DB.char, sessions, t0, t1)
+		report = ns.DB:RivalReport(ns.DB.char, sessions, t0, t1, clips)
 	end
 	if #report == 0 then
 		return {}
@@ -2754,11 +2811,13 @@ function ns.Replay:RivalRows(sessions)
 end
 
 function ns.Replay:CompanyRows(sessions)
-	local t0, t1
+	local t0, t1, clips
 	if self.mode == "level" and self.levelLo and self.t0 and self.t1 then
 		t0, t1 = self.t0, self.t1
+	elseif self.mode == "run" and self.runLo and self.runClips and #self.runClips > 0 then
+		t0, t1, clips = self.t0, self.t1, self.runClips
 	end
-	local report = ns.DB:CompanyReport(ns.DB.char, sessions, t0, t1)
+	local report = ns.DB:CompanyReport(ns.DB.char, sessions, t0, t1, nil, clips)
 	if #report == 0 then
 		return {}
 	end
@@ -3114,10 +3173,12 @@ function ns.Replay:StatsKey(sessions)
 		t1Key = math.floor(self.t1 / 10)
 	end
 	parts[#parts + 1] = string.format(
-		"%s.%s.%s.%s.%s",
+		"%s.%s.%s.%s.%s.%s.%s",
 		self.mode or "",
 		self.levelLo or "",
 		self.levelHi or "",
+		self.runLo or "",
+		self.runHi or "",
 		self.t0 or "",
 		t1Key
 	)
@@ -3149,7 +3210,15 @@ function ns.Replay:ChapterKey(sessions)
 			parts[#parts + 1] = string.format("%s.%s.%s", session.id or i, pts, evs)
 		end
 	end
-	parts[#parts + 1] = string.format("%s.%s.%s.%s", self.mode or "", self.levelLo or "", self.levelHi or "", self.t0 or "")
+	parts[#parts + 1] = string.format(
+		"%s.%s.%s.%s.%s.%s",
+		self.mode or "",
+		self.levelLo or "",
+		self.levelHi or "",
+		self.runLo or "",
+		self.runHi or "",
+		self.t0 or ""
+	)
 	return table.concat(parts, ":")
 end
 
@@ -3310,6 +3379,36 @@ function ns.Replay:ScopeCaption()
 	if other then
 		return string.format(L["Viewing %s (%d sessions). Recording continues on your current character."], who, count)
 	end
+	if self.mode == "run" then
+		local runs = ns.Runs and ns.Runs:Collect(ns.DB.char) or {}
+		if #runs == 0 then
+			return L["No dungeon or raid runs recorded yet."]
+		end
+		if not self.runLo then
+			return L["Pick a run to inspect it. Shift-click a second run for a range."]
+		end
+		local lo = self.runLo
+		local hi = self.runHi or lo
+		if lo <= 1 and hi >= #runs then
+			if #runs == 1 then
+				return L["All runs on this character (1 run)."]
+			end
+			return string.format(L["All runs on this character (%d runs)."], #runs)
+		end
+		if lo == hi then
+			local run = runs[lo]
+			if run then
+				local name = self:InstanceName(run.instID, run.instType)
+				local when = run.open and L["Current"] or date("%m/%d %H:%M", run.t0)
+				return string.format("%s · %s", name, when)
+			end
+		end
+		local picked = hi - lo + 1
+		if picked < 1 then
+			picked = 1
+		end
+		return string.format(L["%d runs selected."], picked)
+	end
 	if self.mode == "level" then
 		if not self.levelLo then
 			return L["Pick a level to replay it. Shift-click a second level for a range."]
@@ -3394,6 +3493,8 @@ function ns.Replay:PlayPieces()
 		and self.playPiecesMode == self.mode
 		and self.playPiecesLo == self.levelLo
 		and self.playPiecesHi == self.levelHi
+		and self.playPiecesRunLo == self.runLo
+		and self.playPiecesRunHi == self.runHi
 		and self.playPiecesT0 == self.t0
 		and self.playPiecesT1 == self.t1
 		and self.playPiecesCount == count
@@ -3403,7 +3504,14 @@ function ns.Replay:PlayPieces()
 		return self.playPieces
 	end
 	local pieces = {}
-	if self.mode == "level" and self.levelLo then
+	if self.mode == "run" and type(self.runClips) == "table" then
+		for i = 1, #self.runClips do
+			local c = self.runClips[i]
+			if c[2] > c[1] then
+				pieces[#pieces + 1] = { t0 = c[1], t1 = c[2] }
+			end
+		end
+	elseif self.mode == "level" and self.levelLo then
 		local spans = ns.DB:LevelSpans(ns.DB.char)
 		local hi = self.levelHi or self.levelLo
 		for i = 1, #spans do
@@ -3436,6 +3544,8 @@ function ns.Replay:PlayPieces()
 	self.playPiecesMode = self.mode
 	self.playPiecesLo = self.levelLo
 	self.playPiecesHi = self.levelHi
+	self.playPiecesRunLo = self.runLo
+	self.playPiecesRunHi = self.runHi
 	self.playPiecesT0 = self.t0
 	self.playPiecesT1 = self.t1
 	self.playPiecesCount = count
@@ -4016,7 +4126,16 @@ function ns.Replay:CollectChapters(sessions)
 		local chapter = merged[i]
 		chapter.name = self:ChapterName(chapter.kind, chapter.map, chapter)
 	end
-	if self.mode == "level" and self.t0 and self.t1 then
+	if self.mode == "run" and self.runClips and ns.Runs then
+		local kept = {}
+		for i = 1, #merged do
+			local chapter = merged[i]
+			if ns.Runs:TimeInClips(self.runClips, chapter.t) then
+				kept[#kept + 1] = chapter
+			end
+		end
+		merged = kept
+	elseif self.mode == "level" and self.t0 and self.t1 then
 		local kept = {}
 		for i = 1, #merged do
 			local chapter = merged[i]
@@ -4519,6 +4638,14 @@ end
 
 function ns.Replay:SelectionKey()
 	local view = ns.DB.viewKey or ""
+	if self.mode == "run" then
+		local lo = self.runLo
+		local hi = self.runHi or lo
+		if not lo then
+			return view .. "|run|"
+		end
+		return string.format("%s|run|%d|%d", view, lo, hi)
+	end
 	if self.mode == "level" then
 		local lo = self.levelLo
 		local hi = self.levelHi or lo
@@ -4581,8 +4708,21 @@ function ns.Replay:ReloadView()
 	local sessions, index = ns.DB:SelectSessions(self.mode, self.index, self.sessionHi)
 	self.sessions = sessions
 	self.index = index
+	self.runClips = nil
+	self.runSeconds = nil
 	local t0, t1 = Bounds(sessions)
-	if self.mode == "level" and self.levelLo then
+	if self.mode == "run" then
+		if self.runLo and ns.Runs then
+			local clips, runSessions, runSeconds, r0, r1 = ns.Runs:SelectionSegments(ns.DB.char, self.runLo, self.runHi)
+			self.runClips = clips
+			self.runSeconds = runSeconds
+			self.sessions = runSessions
+			t0, t1 = r0, r1
+		else
+			self.sessions = {}
+			t0, t1 = nil, nil
+		end
+	elseif self.mode == "level" and self.levelLo then
 		local levelStart, levelStop = ns.DB:LevelBounds(ns.DB.char, self.levelLo, self.levelHi)
 		if levelStart then
 			t0, t1 = levelStart, levelStop or levelStart
@@ -4908,7 +5048,7 @@ function ns.Replay:DropFadedSegments()
 end
 
 function ns.Replay:FollowingLiveTail()
-	if self.playing or self.mode == "level" or self:PreviewFullRoute() then
+	if self.playing or self.mode == "level" or self.mode == "run" or self:PreviewFullRoute() then
 		return false
 	end
 	local live = ns.DB.session
@@ -5080,7 +5220,7 @@ end
 function ns.Replay:NoteLiveClock()
 	local session = ns.DB.session
 	local sessions = self.sessions
-	if self.playing or self.mode == "level" or not session or not sessions or sessions[#sessions] ~= session then
+	if self.playing or self.mode == "level" or self.mode == "run" or not session or not sessions or sessions[#sessions] ~= session then
 		return
 	end
 	local seen = ns.DB:SessionStop(session) or session.seen
@@ -5209,7 +5349,7 @@ function ns.Replay:SyncSessionAnchor()
 end
 
 function ns.Replay:ShowSessions()
-	if self.mode ~= "level" then
+	if self.mode ~= "level" and self.mode ~= "run" then
 		self:RefreshList()
 		self:StyleModeButtons()
 		return
@@ -5217,6 +5357,8 @@ function ns.Replay:ShowSessions()
 	self:RememberPlayhead()
 	self.levelLo = nil
 	self.levelHi = nil
+	self.runLo = nil
+	self.runHi = nil
 	local other = ns.DB.viewKey and ns.DB.playerKey and ns.DB.viewKey ~= ns.DB.playerKey
 	if other then
 		self:SetMode("all", nil, true)
@@ -5225,7 +5367,68 @@ function ns.Replay:ShowSessions()
 	end
 end
 
+function ns.Replay:ShowRuns()
+	self:RememberPlayhead()
+	self.levelLo = nil
+	self.levelHi = nil
+	local runs = ns.Runs and ns.Runs:Collect(ns.DB.char) or {}
+	if #runs > 0 then
+		if not self.runLo or self.runLo > #runs then
+			self.runLo = #runs
+			self.runHi = #runs
+		elseif self.runHi and self.runHi > #runs then
+			self.runHi = #runs
+		end
+	else
+		self.runLo = nil
+		self.runHi = nil
+	end
+	self:SetMode("run", nil, true)
+end
+
+function ns.Replay:SelectRun(index, extend)
+	if not index or not ns.Runs then
+		return
+	end
+	local runs = ns.Runs:Collect(ns.DB.char)
+	local count = #runs
+	if count < 1 then
+		return
+	end
+	if index < 1 then
+		index = 1
+	elseif index > count then
+		index = count
+	end
+	self:RememberPlayhead()
+	if extend and self.runLo then
+		if index < self.runLo then
+			self.runHi = self.runHi or self.runLo
+			self.runLo = index
+		else
+			self.runHi = index
+		end
+		if self.runHi < self.runLo then
+			self.runLo, self.runHi = self.runHi, self.runLo
+		end
+	else
+		self.runLo = index
+		self.runHi = index
+	end
+	self:SetMode("run", nil, true)
+end
+
 function ns.Replay:SelectAll()
+	if self.mode == "run" then
+		local runs = ns.Runs and ns.Runs:Collect(ns.DB.char) or {}
+		if #runs > 0 then
+			self:RememberPlayhead()
+			self.runLo = 1
+			self.runHi = #runs
+			self:SetMode("run", nil, true)
+		end
+		return
+	end
 	if self.mode == "level" then
 		local groups = self:LevelGroups()
 		local lo, hi
@@ -5319,8 +5522,9 @@ function ns.Replay:StyleModeButtons()
 			end
 		end
 	end
-	paint(self.sessionButton, self.mode ~= "level")
+	paint(self.sessionButton, self.mode ~= "level" and self.mode ~= "run")
 	paint(self.levelsButton, self.mode == "level")
+	paint(self.runsButton, self.mode == "run")
 	paint(self.selectAllButton, false)
 end
 
@@ -5341,6 +5545,8 @@ function ns.Replay:ShowLevel(lo, hi)
 	self.playheads[string.format("%s|level|%d|%d", ns.DB.viewKey or "", lo, hi)] = nil
 	self.levelLo = lo
 	self.levelHi = hi
+	self.runLo = nil
+	self.runHi = nil
 	self.playing = false
 	self:SetMode("level", nil, true)
 	self.playhead = self.t0
@@ -5428,6 +5634,190 @@ function ns.Replay:ShowLevelGapTooltip(row)
 	GameTooltip:Show()
 end
 
+function ns.Replay:ShowRunTooltip(row)
+	local run = row and row.runRef
+	if not run or not GameTooltip then
+		return
+	end
+	local name = self:InstanceName(run.instID, run.instType)
+	local isRaid = run.instType == ns.Instance.RAID
+	local tr, tg, tb = 1.00, 0.40, 0.70
+	if isRaid then
+		tr, tg, tb = 0.85, 0.48, 0.68
+	end
+	GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
+	GameTooltip:SetText(name, tr, tg, tb)
+	local kindLabel = ns.InstanceName[run.instType] or L["Dungeon"]
+	local when = run.open and L["Current"] or date("%m/%d %H:%M", run.t0)
+	GameTooltip:AddDoubleLine(kindLabel, when, 0.78, 0.76, 0.70, 0.93, 0.90, 0.78)
+	GameTooltip:AddDoubleLine(L["Time"], FormatClock(run.duration or 0), 0.78, 0.76, 0.70, 0.93, 0.90, 0.78)
+	if (run.bosses or 0) > 0 then
+		GameTooltip:AddDoubleLine(L["Bosses"], Comma(run.bosses), 0.78, 0.76, 0.70, 1.00, 0.72, 0.35)
+	end
+	if (run.kills or 0) > 0 then
+		GameTooltip:AddDoubleLine(L["Kills"], Comma(run.kills), 0.78, 0.76, 0.70, 0.93, 0.90, 0.78)
+	end
+	if (run.deaths or 0) > 0 then
+		GameTooltip:AddDoubleLine(L["Deaths"], Comma(run.deaths), 0.78, 0.76, 0.70, 0.95, 0.42, 0.38)
+	end
+	if (run.turnins or 0) > 0 then
+		GameTooltip:AddDoubleLine(L["Turn-ins"], Comma(run.turnins), 0.78, 0.76, 0.70, 0.45, 0.90, 0.55)
+	end
+	if (run.entries or 1) > 1 then
+		GameTooltip:AddDoubleLine(L["Entries"], Comma(run.entries), 0.78, 0.76, 0.70, 0.78, 0.76, 0.70)
+	end
+	if run.lockout and run.lockout ~= "" then
+		GameTooltip:AddDoubleLine(L["Lockout"], tostring(run.lockout), 0.78, 0.76, 0.70, 0.78, 0.76, 0.70)
+	end
+	GameTooltip:AddLine(L["Shift-click to select a range."], 0.62, 0.60, 0.54, true)
+	GameTooltip:Show()
+end
+
+function ns.Replay:RefreshRunList()
+	local content = self.listContent
+	local journey = ns.DB.char
+	local sessions = journey and journey.sessions or {}
+	local last = sessions[#sessions]
+	local bucket = 0
+	if last and last == ns.DB.session then
+		bucket = math.floor(ns.DB:Now() / 5)
+	end
+	local runs = ns.Runs and ns.Runs:Collect(journey) or {}
+	local listKey = string.format(
+		"%s:%d:%d:%s:%s:%s:%d",
+		tostring(ns.DB.viewKey or ""),
+		#sessions,
+		#runs,
+		tostring(self.runLo or ""),
+		tostring(self.runHi or ""),
+		tostring(self.blockedKey or ""),
+		bucket
+	)
+	if listKey == self.runListKey then
+		return
+	end
+	self.runListKey = listKey
+	self:RefreshCharacters()
+	local lo = self.runLo
+	local hi = self.runHi or lo
+	for i = 1, #runs do
+		local index = #runs - i + 1
+		local run = runs[index]
+		local row = self.rows[i]
+		if not row then
+			row = CreateFrame("Button", nil, content)
+			row:SetHeight(24)
+			row.bar = row:CreateTexture(nil, "BACKGROUND")
+			row.bar:SetAllPoints()
+			row.bar:SetColorTexture(0.85, 0.68, 0.28, 0.16)
+			row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+			row.label:SetJustifyH("LEFT")
+			row.label:SetJustifyV("MIDDLE")
+			row.badge = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+			row.badge:SetJustifyH("RIGHT")
+			row.badge:SetJustifyV("MIDDLE")
+			row.badge:SetPoint("RIGHT", -8, 0)
+			row.badge:Hide()
+			row:SetScript("OnClick", function(button)
+				local shift = IsShiftKeyDown and IsShiftKeyDown()
+				if shift and issecretvalue and issecretvalue(shift) then
+					shift = false
+				end
+				if button.runIndex then
+					ns.Replay:SelectRun(button.runIndex, shift and true or false)
+					return
+				end
+				if button.level then
+					ns.Replay:SelectLevel(button.level, button.levelTop or button.level, shift and true or false)
+					return
+				end
+				if button.sessionIndex then
+					ns.Replay:SelectSession(button.sessionIndex, shift and true or false)
+				end
+			end)
+			row:SetScript("OnEnter", function(button)
+				if button.runRef then
+					ns.Replay:ShowRunTooltip(button)
+				else
+					ns.Replay:ShowLevelGapTooltip(button)
+				end
+			end)
+			row:SetScript("OnLeave", function(button)
+				if GameTooltip and GameTooltip:IsOwned(button) then
+					GameTooltip:Hide()
+				end
+			end)
+			self.rows[i] = row
+		elseif not row.badge then
+			row.badge = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+			row.badge:SetJustifyH("RIGHT")
+			row.badge:SetJustifyV("MIDDLE")
+			row.badge:SetPoint("RIGHT", -8, 0)
+			row.badge:Hide()
+			row:SetScript("OnEnter", function(button)
+				if button.runRef then
+					ns.Replay:ShowRunTooltip(button)
+				else
+					ns.Replay:ShowLevelGapTooltip(button)
+				end
+			end)
+			row:SetScript("OnLeave", function(button)
+				if GameTooltip and GameTooltip:IsOwned(button) then
+					GameTooltip:Hide()
+				end
+			end)
+		end
+		row:SetHeight(24)
+		row.sessionIndex = nil
+		row.sessionRef = nil
+		row.level = nil
+		row.levelTop = nil
+		row.levelGroup = nil
+		row.runIndex = index
+		row.runRef = run
+		if row.delBtn then
+			row.delBtn:Hide()
+		end
+		if row.confirmBtn then
+			row.confirmBtn:Hide()
+		end
+		if row.cancelBtn then
+			row.cancelBtn:Hide()
+		end
+		local selected = lo and index >= lo and index <= hi
+		local when = run.open and L["Current"] or date("%m/%d", run.t0)
+		local name = self:InstanceName(run.instID, run.instType)
+		row.badge:SetText(FormatClock(run.duration or 0))
+		row.badge:Show()
+		row.label:ClearAllPoints()
+		row.label:SetPoint("LEFT", 10, 0)
+		row.label:SetPoint("RIGHT", row.badge, "LEFT", -6, 0)
+		row.label:SetJustifyH("LEFT")
+		row.label:SetJustifyV("MIDDLE")
+		row.label:SetWordWrap(false)
+		row.label:SetText(string.format("%s  %s", when, name))
+		row.bar:SetShown(selected and true or false)
+		if selected then
+			row.label:SetTextColor(1, 0.86, 0.45)
+			row.badge:SetTextColor(1, 0.86, 0.45)
+		elseif run.instType == ns.Instance.RAID then
+			row.label:SetTextColor(0.88, 0.72, 0.82)
+			row.badge:SetTextColor(0.75, 0.62, 0.70)
+		else
+			row.label:SetTextColor(0.86, 0.82, 0.78)
+			row.badge:SetTextColor(0.70, 0.66, 0.60)
+		end
+		row:ClearAllPoints()
+		row:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -((i - 1) * 24))
+		row:SetPoint("RIGHT", content, "RIGHT", 0, 0)
+		row:Show()
+	end
+	for i = #runs + 1, #self.rows do
+		self.rows[i]:Hide()
+	end
+	content:SetHeight(math.max(24, #runs * 24))
+end
+
 function ns.Replay:RefreshLevelList()
 	local content = self.listContent
 	local journey = ns.DB.char
@@ -5476,6 +5866,10 @@ function ns.Replay:RefreshLevelList()
 				if shift and issecretvalue and issecretvalue(shift) then
 					shift = false
 				end
+				if button.runIndex then
+					ns.Replay:SelectRun(button.runIndex, shift and true or false)
+					return
+				end
 				if button.level then
 					ns.Replay:SelectLevel(button.level, button.levelTop or button.level, shift and true or false)
 					return
@@ -5485,7 +5879,11 @@ function ns.Replay:RefreshLevelList()
 				end
 			end)
 			row:SetScript("OnEnter", function(button)
-				ns.Replay:ShowLevelGapTooltip(button)
+				if button.runRef then
+					ns.Replay:ShowRunTooltip(button)
+				else
+					ns.Replay:ShowLevelGapTooltip(button)
+				end
 			end)
 			row:SetScript("OnLeave", function(button)
 				if GameTooltip and GameTooltip:IsOwned(button) then
@@ -5500,7 +5898,11 @@ function ns.Replay:RefreshLevelList()
 			row.badge:SetPoint("RIGHT", -8, 0)
 			row.badge:Hide()
 			row:SetScript("OnEnter", function(button)
-				ns.Replay:ShowLevelGapTooltip(button)
+				if button.runRef then
+					ns.Replay:ShowRunTooltip(button)
+				else
+					ns.Replay:ShowLevelGapTooltip(button)
+				end
 			end)
 			row:SetScript("OnLeave", function(button)
 				if GameTooltip and GameTooltip:IsOwned(button) then
@@ -5511,6 +5913,8 @@ function ns.Replay:RefreshLevelList()
 		row:SetHeight(24)
 		row.sessionIndex = nil
 		row.sessionRef = nil
+		row.runIndex = nil
+		row.runRef = nil
 		if row.delBtn then
 			row.delBtn:Hide()
 		end
@@ -5762,12 +6166,24 @@ function ns.Replay:CaptureSelectionRefs()
 			end
 		end
 	end
+	local runKeys
+	if self.mode == "run" and self.runLo and ns.Runs then
+		local runs = ns.Runs:Collect(ns.DB.char)
+		local hi = self.runHi or self.runLo
+		runKeys = {}
+		for i = self.runLo, hi do
+			if runs[i] and runs[i].key then
+				runKeys[runs[i].key] = true
+			end
+		end
+	end
 	return {
 		journey = ns.DB.char,
 		mode = self.mode,
 		oldIndex = self.index,
 		idxSession = self.index and sessions[self.index] or nil,
 		span = span,
+		runKeys = runKeys,
 	}
 end
 
@@ -5775,6 +6191,10 @@ function ns.Replay:RestoreSelectionAfterDelete(snap)
 	self.armedDelete = nil
 	self.statsKey = nil
 	self.chapterKey = nil
+	self.runListKey = nil
+	if ns.Runs then
+		ns.Runs:Invalidate(snap and snap.journey)
+	end
 	if snap and snap.journey and snap.journey ~= ns.DB.char then
 		return
 	end
@@ -5796,6 +6216,41 @@ function ns.Replay:RestoreSelectionAfterDelete(snap)
 		self.index = nil
 		self.sessionLo = nil
 		self.sessionHi = nil
+		self.runLo = nil
+		self.runHi = nil
+	elseif self.mode == "run" then
+		local runs = ns.Runs and ns.Runs:Collect(ns.DB.char) or {}
+		local rCount = #runs
+		if rCount == 0 then
+			self.runLo = nil
+			self.runHi = nil
+		else
+			local lo, hi
+			local keptRuns = snap and snap.runKeys
+			if keptRuns then
+				for i = 1, rCount do
+					if runs[i] and keptRuns[runs[i].key] then
+						if not lo then
+							lo = i
+						end
+						hi = i
+					end
+				end
+			end
+			if lo then
+				self.runLo = lo
+				self.runHi = hi
+			else
+				local fallback = self.runLo or rCount
+				if fallback > rCount then
+					fallback = rCount
+				elseif fallback < 1 then
+					fallback = 1
+				end
+				self.runLo = fallback
+				self.runHi = fallback
+			end
+		end
 	elseif self.mode == "one" then
 		local found = findSession(snap and snap.idxSession)
 		if found then
@@ -5908,12 +6363,20 @@ function ns.Replay:RefreshList()
 	if not content then
 		return
 	end
+	if self.mode == "run" then
+		self.listStamp = nil
+		self.levelListKey = nil
+		self:RefreshRunList()
+		return
+	end
 	if self.mode == "level" then
 		self.listStamp = nil
+		self.runListKey = nil
 		self:RefreshLevelList()
 		return
 	end
 	self.levelListKey = nil
+	self.runListKey = nil
 	local sessions = ns.DB:Sessions()
 	local stamp = self:ListStamp(sessions)
 	if stamp == self.listStamp then
@@ -5956,6 +6419,10 @@ function ns.Replay:RefreshList()
 				if shift and issecretvalue and issecretvalue(shift) then
 					shift = false
 				end
+				if button.runIndex then
+					ns.Replay:SelectRun(button.runIndex, shift and true or false)
+					return
+				end
 				if button.level then
 					ns.Replay:SelectLevel(button.level, button.levelTop or button.level, shift and true or false)
 					return
@@ -5972,6 +6439,8 @@ function ns.Replay:RefreshList()
 			row.badge:Hide()
 		end
 		row.levelGroup = nil
+		row.runIndex = nil
+		row.runRef = nil
 		row.sessionIndex = index
 		row.sessionRef = session
 		row.level = nil
@@ -6160,6 +6629,17 @@ end
 -- while you stand still after a hearth.
 function ns.Replay:ExtendLiveT1()
 	if not self.sessions then
+		return
+	end
+	if self.mode == "run" then
+		if self.runLo and ns.Runs then
+			local clips, _, runSeconds, _, runStop = ns.Runs:SelectionSegments(ns.DB.char, self.runLo, self.runHi)
+			self.runClips = clips
+			self.runSeconds = runSeconds
+			if runStop and (not self.t1 or runStop > self.t1) then
+				self.t1 = runStop
+			end
+		end
 		return
 	end
 	if self.mode == "level" and self.levelLo then
@@ -6920,6 +7400,8 @@ function ns.Replay:CreateFrame()
 				if ns.Viz then
 					ns.Viz.selectedChars = nil
 				end
+				ns.Replay.runLo = nil
+				ns.Replay.runHi = nil
 				if info.key == ns.DB.playerKey then
 					ns.Replay:SetMode("current", nil, true)
 				else
@@ -7034,22 +7516,30 @@ function ns.Replay:CreateFrame()
 		end
 	end)
 
-	local sessionButton = MakeButton(frame, L["Sessions"], 96)
+	local sessionButton = MakeButton(frame, L["Sessions"], 68)
 	sessionButton:SetPoint("TOPLEFT", 16, -68)
 	sessionButton:SetScript("OnClick", function()
 		ns.Replay:ShowSessions()
 	end)
 
-	local levelsButton = MakeButton(frame, L["Levels"], 88)
-	levelsButton:SetPoint("LEFT", sessionButton, "RIGHT", 8, 0)
+	local levelsButton = MakeButton(frame, L["Levels"], 58)
+	levelsButton:SetPoint("LEFT", sessionButton, "RIGHT", 5, 0)
 	levelsButton:SetScript("OnClick", function()
 		ns.Replay:RememberPlayhead()
 		ns.Replay.levelLo = nil
 		ns.Replay.levelHi = nil
+		ns.Replay.runLo = nil
+		ns.Replay.runHi = nil
 		ns.Replay:SetMode("level", nil, true)
 	end)
 
-	local selectAll = MakeButton(frame, L["All"], 48)
+	local runsButton = MakeButton(frame, L["Runs"], 50)
+	runsButton:SetPoint("LEFT", levelsButton, "RIGHT", 5, 0)
+	runsButton:SetScript("OnClick", function()
+		ns.Replay:ShowRuns()
+	end)
+
+	local selectAll = MakeButton(frame, L["All"], 42)
 	selectAll:SetPoint("TOPRIGHT", -16, -68)
 	selectAll:SetScript("OnClick", function()
 		ns.Replay:SelectAll()
@@ -7367,6 +7857,7 @@ function ns.Replay:CreateFrame()
 	self.blockedLink = blockedLink
 	self.sessionButton = sessionButton
 	self.levelsButton = levelsButton
+	self.runsButton = runsButton
 	self.selectAllButton = selectAll
 	self.scroll = scroll
 	self.listContent = content
@@ -7787,6 +8278,7 @@ function ns.Replay:SkinButtons()
 	-- Chapter nav glyphs are bare text on the strip; skip Button paint so
 	-- skins do not wrap them in extra chrome.
 	buttons[#buttons + 1] = self.levelsButton
+	buttons[#buttons + 1] = self.runsButton
 	return buttons
 end
 
