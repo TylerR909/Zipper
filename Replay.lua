@@ -132,6 +132,204 @@ local function SessionSpan(session)
 	return startAt, endAt
 end
 
+local REPLAY_TRACK_CAP = 5
+local REPLAY_POINT_CAP = 25000
+local REPLAY_PREFETCH_AHEAD = 2
+
+local trackWindow = {}
+local trackWindowCount = 0
+local trackWindowPoints = 0
+local trackWindowSeq = 0
+local trackWindowViewKey = nil
+
+function ns.Replay:ClearTrackWindow()
+	if trackWindowCount == 0 and trackWindowPoints == 0 and trackWindowViewKey == nil then
+		return
+	end
+	trackWindow = {}
+	trackWindowCount = 0
+	trackWindowPoints = 0
+	trackWindowViewKey = nil
+end
+
+function ns.Replay:TrackWindowStats()
+	return trackWindowCount, trackWindowPoints
+end
+
+function ns.Replay:PeekReplayTrack(session, host, noTouch)
+	if not session then
+		return nil
+	end
+	local loaded = ns.DB:LoadedTrack(session, host)
+	if loaded then
+		return loaded
+	end
+	if host and host ~= ns.DB.char then
+		return nil
+	end
+	local viewKey = ns.DB and ns.DB.viewKey or nil
+	if trackWindowViewKey ~= viewKey then
+		if not noTouch then
+			self:ClearTrackWindow()
+		end
+		return nil
+	end
+	local entry = trackWindow[session]
+	if not entry then
+		return nil
+	end
+	local pts, evs = ns.DB:TrackCounts(session, host)
+	local rgen = ns.DB:TrackGen(session)
+	if entry.pts == pts and entry.evs == evs and entry.rgen == rgen then
+		if not noTouch then
+			trackWindowSeq = trackWindowSeq + 1
+			entry.seq = trackWindowSeq
+		end
+		return entry.track
+	end
+	trackWindow[session] = nil
+	trackWindowCount = math.max(0, trackWindowCount - 1)
+	trackWindowPoints = math.max(0, trackWindowPoints - (entry.pts or 0))
+	return nil
+end
+
+local function EvictReplayTrack(protected)
+	local oldestKey, oldestEntry
+	for key, entry in pairs(trackWindow) do
+		if not (protected and protected[key]) then
+			if not oldestEntry or entry.seq < oldestEntry.seq then
+				oldestEntry = entry
+				oldestKey = key
+			end
+		end
+	end
+	if not oldestKey then
+		return false
+	end
+	trackWindow[oldestKey] = nil
+	trackWindowCount = math.max(0, trackWindowCount - 1)
+	trackWindowPoints = math.max(0, trackWindowPoints - (oldestEntry.pts or 0))
+	return true
+end
+
+function ns.Replay:GetReplayTrack(session, host, protected)
+	if not session then
+		return nil
+	end
+	local hit = self:PeekReplayTrack(session, host, false)
+	if hit then
+		return hit
+	end
+	local track = ns.DB:ReadTrack(session, host)
+	if session == ns.DB.session or (host and host ~= ns.DB.char) then
+		return track
+	end
+	local viewKey = ns.DB and ns.DB.viewKey or nil
+	if trackWindowViewKey ~= viewKey then
+		self:ClearTrackWindow()
+		trackWindowViewKey = viewKey
+	end
+	local pts, evs = ns.DB:TrackCounts(session, host)
+	local rgen = ns.DB:TrackGen(session)
+	while trackWindowCount >= REPLAY_TRACK_CAP or (trackWindowCount > 0 and (trackWindowPoints + pts) > REPLAY_POINT_CAP) do
+		if not EvictReplayTrack(protected) then
+			if protected then
+				return track
+			end
+			break
+		end
+	end
+	if protected and (trackWindowCount >= REPLAY_TRACK_CAP or (trackWindowCount > 0 and (trackWindowPoints + pts) > REPLAY_POINT_CAP)) then
+		return track
+	end
+	trackWindowSeq = trackWindowSeq + 1
+	trackWindow[session] = {
+		track = track,
+		pts = pts,
+		evs = evs,
+		rgen = rgen,
+		seq = trackWindowSeq,
+	}
+	trackWindowCount = trackWindowCount + 1
+	trackWindowPoints = trackWindowPoints + pts
+	return track
+end
+
+-- During active playback, warm at most one upcoming closed session per tick
+-- (up to REPLAY_PREFETCH_AHEAD sessions ahead of the playhead) without evicting
+-- the active session or visible trail window.
+function ns.Replay:PrefetchReplayTracks(sessions, epoch)
+	if not self.playing or type(sessions) ~= "table" or #sessions < 2 or type(epoch) ~= "number" then
+		return
+	end
+	local curS
+	for s = 1, #sessions do
+		local startAt, endAt = SessionSpan(sessions[s])
+		if startAt and epoch <= endAt then
+			curS = s
+			break
+		end
+	end
+	if not curS then
+		return
+	end
+	local curSession = sessions[curS]
+	local protected = {}
+	local protectedCount = 0
+	local protectedPts = 0
+	local oldest = self:TrailSpan()
+	local trailFirstS = curS
+	if oldest then
+		for s = curS, 1, -1 do
+			local startAt, endAt = SessionSpan(sessions[s])
+			if not startAt or endAt < oldest then
+				break
+			end
+			trailFirstS = s
+		end
+	end
+	if (curS - trailFirstS + 1) <= REPLAY_TRACK_CAP then
+		for s = trailFirstS, curS do
+			local sess = sessions[s]
+			if sess and sess ~= ns.DB.session and not protected[sess] then
+				local pts = ns.DB:TrackCounts(sess)
+				if pts > 0 then
+					protected[sess] = true
+					protectedCount = protectedCount + 1
+					protectedPts = protectedPts + pts
+				end
+			end
+		end
+	elseif curSession and curSession ~= ns.DB.session then
+		local pts = ns.DB:TrackCounts(curSession)
+		if pts > 0 then
+			protected[curSession] = true
+			protectedCount = 1
+			protectedPts = pts
+		end
+	end
+	if protectedCount >= REPLAY_TRACK_CAP or protectedPts >= REPLAY_POINT_CAP then
+		return
+	end
+	local limit = math.min(#sessions, curS + REPLAY_PREFETCH_AHEAD)
+	for k = curS + 1, limit do
+		local nextSession = sessions[k]
+		if nextSession and nextSession ~= ns.DB.session then
+			local pts = ns.DB:TrackCounts(nextSession)
+			if pts > 0 and not self:PeekReplayTrack(nextSession, nil, true) then
+				if (protectedPts + pts) <= REPLAY_POINT_CAP then
+					self:GetReplayTrack(nextSession, nil, protected)
+					-- Keep the active session newest so it is never first to evict.
+					if curSession and curSession ~= ns.DB.session then
+						self:PeekReplayTrack(curSession, nil, false)
+					end
+				end
+				return
+			end
+		end
+	end
+end
+
 -- Locate the sample(s) bracketing `epoch` across `sessions` without pinning packed tracks.
 -- Returns map1, x1, y1, t1, map2, x2, y2, t2, prevMap, prevX, prevY, prevT.
 local function LocatePoint(sessions, epoch)
@@ -141,11 +339,15 @@ local function LocatePoint(sessions, epoch)
 		local startAt, endAt = SessionSpan(session)
 		if startAt then
 			if epoch <= endAt then
-				local status, m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt = ns.DB:SessionPointAt(session, epoch)
-				if status == "before" or status == "inside" then
-					return m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt
-				elseif status == "after" then
-					leftS = s
+				local pts = ns.DB:TrackCounts(session)
+				if pts > 0 then
+					local preloaded = ns.Replay:GetReplayTrack(session)
+					local status, m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt = ns.DB:SessionPointAt(session, epoch, nil, preloaded)
+					if status == "before" or status == "inside" then
+						return m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt
+					elseif status == "after" then
+						leftS = s
+					end
 				end
 			else
 				leftS = s
@@ -156,9 +358,14 @@ local function LocatePoint(sessions, epoch)
 		return nil
 	end
 	for s = leftS, 1, -1 do
-		local status, m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt = ns.DB:SessionPointAt(sessions[s], epoch)
-		if status ~= "empty" then
-			return m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt
+		local session = sessions[s]
+		local pts = ns.DB:TrackCounts(session)
+		if pts > 0 then
+			local preloaded = ns.Replay:GetReplayTrack(session)
+			local status, m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt = ns.DB:SessionPointAt(session, epoch, nil, preloaded)
+			if status ~= "empty" then
+				return m1, x1, y1, t1, m2, x2, y2, t2, pm, px, py, pt
+			end
 		end
 	end
 	return nil
@@ -649,7 +856,36 @@ function ns.Replay:BreakTimes(sessions, oldest, newest)
 	return times
 end
 
-function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, instanceSpans, cap, localTracks)
+local function CompactPathBuf(xs, ys, brk, modes, speeds, times, maps, n, minDistSq)
+	if n <= 1 then
+		return n, xs[1], ys[1], modes[1]
+	end
+	local w = 1
+	local lx, ly, lm = xs[1], ys[1], modes[1]
+	for k = 2, n do
+		local keep = brk[k] or modes[k] ~= lm
+		if not keep then
+			local dx, dy = xs[k] - lx, ys[k] - ly
+			keep = (dx * dx + dy * dy) >= minDistSq
+		end
+		if keep then
+			w = w + 1
+			if w ~= k then
+				xs[w] = xs[k]
+				ys[w] = ys[k]
+				brk[w] = brk[k]
+				modes[w] = modes[k]
+				speeds[w] = speeds[k]
+				times[w] = times[k]
+				maps[w] = maps[k]
+			end
+			lx, ly, lm = xs[w], ys[w], modes[w]
+		end
+	end
+	return w, lx, ly, lm
+end
+
+function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, instanceSpans, cap, maxCoarsens)
 	if oldest == nil and newest == nil then
 		oldest, newest = self:TrailSpan()
 	end
@@ -663,14 +899,35 @@ function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, in
 	end
 	local xs, ys, brk, modes, speeds, times, maps = buf.xs, buf.ys, buf.brk, buf.modes, buf.speeds, buf.times, buf.maps
 	local n = 0
+	local peakN = 0
 	local prevT
 	local lastX, lastY, lastMode
 	local open = false
 	local minDistSq = minDist * minDist
+	local coarsens = 0
+	maxCoarsens = maxCoarsens or 0
+	-- Keep closed sessions in the bounded replay window only when the visible trail
+	-- fits inside it; wider previews stream transiently so they never thrash playback.
+	local windowSessions = 0
+	for s = 1, #sessions do
+		local session = sessions[s]
+		local sessStart, sessStop = SessionSpan(session)
+		if sessStart then
+			if newest and sessStart > newest then
+				break
+			elseif (not oldest or sessStop >= oldest) and session ~= ns.DB.session and ns.DB:TrackCounts(session) > 0 then
+				windowSessions = windowSessions + 1
+				if windowSessions > REPLAY_TRACK_CAP then
+					break
+				end
+			end
+		end
+	end
+	local useWindow = windowSessions <= REPLAY_TRACK_CAP
 	local function finish()
-		local prevN = buf.prevN or 0
-		if prevN > n then
-			for i = n + 1, prevN do
+		local clearTo = math.max(buf.prevN or 0, peakN)
+		if clearTo > n then
+			for i = n + 1, clearTo do
 				xs[i] = nil
 				ys[i] = nil
 				brk[i] = nil
@@ -681,7 +938,7 @@ function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, in
 			end
 		end
 		buf.prevN = n
-		return xs, ys, brk, modes, speeds, times, maps, n
+		return xs, ys, brk, modes, speeds, times, maps, n, minDist
 	end
 	for s = 1, #sessions do
 		local session = sessions[s]
@@ -690,74 +947,87 @@ function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, in
 			if newest and sessStart > newest then
 				break
 			elseif not oldest or sessStop >= oldest then
-				local track = localTracks and localTracks[session]
-				if not track then
-					track = ns.DB:ReadTrack(session)
-					if localTracks then
-						localTracks[session] = track
+				local pts = ns.DB:TrackCounts(session)
+				if pts > 0 then
+					local track
+					if useWindow then
+						track = self:GetReplayTrack(session)
+					else
+						track = self:PeekReplayTrack(session, nil, true) or ns.DB:ReadTrack(session)
 					end
-				end
-				local count = #track.t
-				if count > 0 then
-					local origin = session.s
-					local startT = origin + track.t[1]
-					local endT = origin + track.t[count]
-					if newest and startT > newest then
-						break
-					elseif not oldest or endT >= oldest then
-						local inferred
-						local i0 = 1
-						if oldest and startT < oldest then
-							i0 = FirstIndexAtOrAfter(track.t, origin, oldest)
-						end
-						for i = i0, count do
-							local t = origin + track.t[i]
-							if newest and t > newest then
-								break
+					local count = #track.t
+					if count > 0 then
+						local origin = session.s
+						local startT = origin + track.t[1]
+						local endT = origin + track.t[count]
+						if newest and startT > newest then
+							break
+						elseif not oldest or endT >= oldest then
+							local inferred
+							local i0 = 1
+							if oldest and startT < oldest then
+								i0 = FirstIndexAtOrAfter(track.t, origin, oldest)
 							end
-							if self:InsideSkippedInstance(t, instanceSpans) then
-								open = false
-								prevT = t
-							else
-								local px, py = self:Project(track.m[i], track.x[i] / ns.COORD_SCALE, track.y[i] / ns.COORD_SCALE)
-								local mode = track.mode and track.mode[i]
-								if mode == nil then
-									if not inferred then
-										inferred = self:InferModes(track)
-									end
-									mode = inferred[i] or ns.Travel.FOOT
+							for i = i0, count do
+								local t = origin + track.t[i]
+								if newest and t > newest then
+									break
 								end
-								local speed = (track.spd and track.spd[i]) or 100
-								local gap = prevT and (t - prevT) > ns.CONTINUE_SECONDS
-								local crosses = false
-								if prevT then
-									crosses, breakIndex = self:CrossesBreak(prevT, t, breakTimes, breakIndex)
-								end
-								if not px or gap then
+								if self:InsideSkippedInstance(t, instanceSpans) then
 									open = false
+									prevT = t
 								else
-									local keep = not open
-									if open then
-										local dx, dy = px - lastX, py - lastY
-										keep = (dx * dx + dy * dy) >= minDistSq or mode ~= lastMode or crosses
+									local px, py = self:Project(track.m[i], track.x[i] / ns.COORD_SCALE, track.y[i] / ns.COORD_SCALE)
+									local mode = track.mode and track.mode[i]
+									if mode == nil then
+										if not inferred then
+											inferred = self:InferModes(track)
+										end
+										mode = inferred[i] or ns.Travel.FOOT
 									end
-									if keep then
-										n = n + 1
-										xs[n] = px
-										ys[n] = py
-										modes[n] = mode
-										speeds[n] = speed
-										times[n] = t
-										maps[n] = track.m[i]
-										brk[n] = (not open) or crosses
-										lastX, lastY, lastMode = px, py, mode
-										open = true
-										if cap and n > cap then
-											return finish()
+									local speed = (track.spd and track.spd[i]) or 100
+									local gap = prevT and (t - prevT) > ns.CONTINUE_SECONDS
+									local crosses = false
+									if prevT then
+										crosses, breakIndex = self:CrossesBreak(prevT, t, breakTimes, breakIndex)
+									end
+									if not px or gap then
+										open = false
+									else
+										local keep = not open
+										if open then
+											local dx, dy = px - lastX, py - lastY
+											keep = (dx * dx + dy * dy) >= minDistSq or mode ~= lastMode or crosses
+										end
+										if keep then
+											n = n + 1
+											if n > peakN then
+												peakN = n
+											end
+											xs[n] = px
+											ys[n] = py
+											modes[n] = mode
+											speeds[n] = speed
+											times[n] = t
+											maps[n] = track.m[i]
+											brk[n] = (not open) or crosses
+											lastX, lastY, lastMode = px, py, mode
+											open = true
+											if cap and n > cap then
+												while n > cap and coarsens < maxCoarsens do
+													coarsens = coarsens + 1
+													minDist = minDist * 2
+													minDistSq = minDist * minDist
+													n, lastX, lastY, lastMode = CompactPathBuf(xs, ys, brk, modes, speeds, times, maps, n, minDistSq)
+												end
+												if n > cap then
+													return finish()
+												end
+											end
 										end
 									end
+									prevT = t
 								end
-								prevT = t
 							end
 						end
 					end
@@ -771,6 +1041,9 @@ function ns.Replay:CollectPath(sessions, minDist, oldest, newest, breakTimes, in
 			local px, py = self:Project(mapID, x, y)
 			if px and (n == 0 or math.abs(xs[n] - px) > 0.00001 or math.abs(ys[n] - py) > 0.00001) then
 				n = n + 1
+				if n > peakN then
+					peakN = n
+				end
 				xs[n] = px
 				ys[n] = py
 				modes[n] = modes[n - 1] or ns.Travel.FOOT
@@ -1037,18 +1310,9 @@ function ns.Replay:DrawPath(sessions)
 	local oldest, newest = self:TrailSpan()
 	local breakTimes = self:BreakTimes(sessions, oldest, newest)
 	local instanceSpans = self:InstanceSpans(sessions, oldest, newest)
-	local localTracks = {}
-	local minDist = 0.0015
-	local xs, ys, brk, modes, speeds, times, maps, n
-	for attempt = 1, 5 do
-		xs, ys, brk, modes, speeds, times, maps, n = self:CollectPath(
-			sessions, minDist, oldest, newest, breakTimes, instanceSpans, LINE_CAP, localTracks
-		)
-		if n <= LINE_CAP then
-			break
-		end
-		minDist = minDist * 2
-	end
+	local xs, ys, brk, modes, speeds, times, maps, n, minDist = self:CollectPath(
+		sessions, 0.0015, oldest, newest, breakTimes, instanceSpans, LINE_CAP, 4
+	)
 	self.pathMinDist = minDist
 	self.lineUsed = 0
 	self.segmentCount = 0
@@ -1136,29 +1400,26 @@ function ns.Replay:DrawMarkers(sessions, stance)
 	local fishCluster = {}
 	local tipFishing = (stance or self:PlayheadStance()) == "fish"
 	local tipMap, tipX, tipY = self:PlayheadPlace()
-	local localEvents = {}
-	local function draw(wantKill, cap)
-		local shown = 0
-		for s = #sessions, 1, -1 do
-			if shown >= cap then
-				break
-			end
-			local session = sessions[s]
-			local sessStart = session.s or 0
-			local sessStop = ns.DB:SessionStop(session) or sessStart
-			if (not oldest or sessStop >= oldest - 2) and (not newest or sessStart <= newest + 2) then
-				local track = localEvents[session]
-				if not track then
-					track = ns.DB:ReadEvents(session)
-					localEvents[session] = track
-				end
+	local shownOther = 0
+	local shownKill = 0
+	for s = #sessions, 1, -1 do
+		if shownOther >= MARKER_CAP and shownKill >= KILL_CAP then
+			break
+		end
+		local session = sessions[s]
+		local sessStart = session.s or 0
+		local sessStop = ns.DB:SessionStop(session) or sessStart
+		if (not oldest or sessStop >= oldest - 2) and (not newest or sessStart <= newest + 2) then
+			local _, evs = ns.DB:TrackCounts(session)
+			if evs > 0 then
+				local track = self:PeekReplayTrack(session, nil, true) or ns.DB:ReadEvents(session)
 				for i = #track.ek, 1, -1 do
-					if shown >= cap then
+					if shownOther >= MARKER_CAP and shownKill >= KILL_CAP then
 						break
 					end
 					local kind = track.ek[i]
 					local isKill = kind == Kind.KILL
-					if isKill == wantKill then
+					if (isKill and shownKill < KILL_CAP) or (not isKill and shownOther < MARKER_CAP) then
 						local spec = ns.EventSpec and ns.EventSpec[kind]
 						local when = sessStart + (track.et[i] or 0)
 						local spanEnd = spec and spec.shape == "span" and track.ea[i] == 1
@@ -1189,7 +1450,11 @@ function ns.Replay:DrawMarkers(sessions, stance)
 									if not skipFish then
 										local px, py = self:Project(mapID, nx, ny)
 										if px then
-											shown = shown + 1
+											if isKill then
+												shownKill = shownKill + 1
+											else
+												shownOther = shownOther + 1
+											end
 											local marker = self:AcquireMarker()
 											local size = self:PaintMarker(marker, kind, track.ea[i])
 											marker:SetAlpha(fade)
@@ -1220,8 +1485,6 @@ function ns.Replay:DrawMarkers(sessions, stance)
 			end
 		end
 	end
-	draw(false, MARKER_CAP)
-	draw(true, KILL_CAP)
 	self:HideSpareMarkers()
 end
 
@@ -1582,12 +1845,12 @@ function ns.Replay:CollectStats(sessions)
 	local isLevelClip = (self.mode == "level" and self.levelLo and self.t0 and self.t1) and true or false
 	for s = 1, #sessions do
 		local session = sessions[s]
-		local endT = ns.DB:SessionStop(session) or session.s
+		local fullEnd = ns.DB:SessionStop(session) or session.s
+		local endT = fullEnd
 		if self.mode == "level" and self.t1 and self.t1 < endT then
 			endT = self.t1
 		end
 		if not isLevelClip then
-			local fullEnd = ns.DB:SessionStop(session) or session.s
 			if fullEnd > session.s then
 				recorded = recorded + (fullEnd - session.s)
 			end
@@ -1599,9 +1862,23 @@ function ns.Replay:CollectStats(sessions)
 			bgLosses = bgLosses + (session.bgL or 0)
 		end
 		local pts, evs = ns.DB:TrackCounts(session)
-		local canCache = (not isLevelClip) and (session ~= live)
-		local cached = canCache and statsSessionCache[session]
-		if cached and cached.pts == pts and cached.evs == evs and cached.seen == (session.seen or 0) then
+		local rgen = ns.DB:TrackGen(session)
+		local cached = (session ~= live) and statsSessionCache[session]
+		local cacheHit = cached
+			and cached.pts == pts
+			and cached.evs == evs
+			and cached.seen == (session.seen or 0)
+			and cached.rgen == rgen
+			and (not isLevelClip or (
+				(not cached.minT or cached.minT >= self.t0)
+				and (not cached.maxT or cached.maxT <= self.t1)
+				and fullEnd <= self.t1
+			))
+		if cacheHit then
+			if isLevelClip then
+				kills = kills + (cached.kills or 0)
+				turnins = turnins + (cached.turnins or 0)
+			end
 			samples = samples + cached.samples
 			footTime = footTime + cached.footTime
 			mountTime = mountTime + cached.mountTime
@@ -1653,10 +1930,13 @@ function ns.Replay:CollectStats(sessions)
 			local sFootY, sMountY, sFlightY, sYardsKnown = 0, 0, 0, false
 			local sSpeedT, sSpeedSum, sMaxSpeed = 0, 0, 0
 			local sAccepts, sBosses, sDeaths, sSummons, sHearths, sFlights, sMounts, sPortals, sTrainers, sZoneChanges = 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+			local sKills, sTurnins = 0, 0
 			local sPvPKills, sDuels, sDuelWins, sDuelLosses = 0, 0, 0, 0
 			local sZones = {}
 			local sEntered, sInside = {}, {}
-			local track = ns.DB:ReadTrack(session)
+			local sMinT, sMaxT
+			local anyClipped = isLevelClip and (fullEnd > self.t1) or false
+			local track = self:PeekReplayTrack(session, nil, true) or ns.DB:ReadTrack(session)
 			local sSamples = #track.t
 			local modes = track.mode
 			if not modes or #modes < sSamples then
@@ -1664,7 +1944,14 @@ function ns.Replay:CollectStats(sessions)
 			end
 			for i = 1, sSamples do
 				local sampleT = session.s + (track.t[i] or 0)
+				if not sMinT or sampleT < sMinT then
+					sMinT = sampleT
+				end
+				if not sMaxT or sampleT > sMaxT then
+					sMaxT = sampleT
+				end
 				if isLevelClip and (sampleT < self.t0 or sampleT > self.t1) then
+					anyClipped = true
 					sampleT = nil
 				end
 				if sampleT then
@@ -1714,13 +2001,20 @@ function ns.Replay:CollectStats(sessions)
 				local kind = track.ek[i]
 				local t = session.s + (track.et[i] or 0)
 				local extra = track.ea[i]
+				if not sMinT or t < sMinT then
+					sMinT = t
+				end
+				if not sMaxT or t > sMaxT then
+					sMaxT = t
+				end
 				if isLevelClip and (t < self.t0 or t > self.t1) then
+					anyClipped = true
 					kind = nil
 				end
-				if kind == Kind.KILL and isLevelClip then
-					kills = kills + 1
-				elseif kind == Kind.QUEST_TURNIN and isLevelClip then
-					turnins = turnins + 1
+				if kind == Kind.KILL then
+					sKills = sKills + 1
+				elseif kind == Kind.QUEST_TURNIN then
+					sTurnins = sTurnins + 1
 				elseif kind == Kind.AFK_START then
 					afkStart = t
 				elseif kind == Kind.AFK_END and afkStart then
@@ -1806,11 +2100,16 @@ function ns.Replay:CollectStats(sessions)
 			if instStart and endT > instStart and inside[instType] then
 				sInside[instType] = (sInside[instType] or 0) + (endT - instStart)
 			end
-			if canCache then
+			if session ~= live and not anyClipped then
 				statsSessionCache[session] = {
 					pts = pts,
 					evs = evs,
+					rgen = rgen,
 					seen = session.seen or 0,
+					minT = sMinT,
+					maxT = sMaxT,
+					kills = sKills,
+					turnins = sTurnins,
 					samples = sSamples,
 					footTime = sFootT,
 					mountTime = sMountT,
@@ -1844,6 +2143,10 @@ function ns.Replay:CollectStats(sessions)
 					entered = sEntered,
 					inside = sInside,
 				}
+			end
+			if isLevelClip then
+				kills = kills + sKills
+				turnins = turnins + sTurnins
 			end
 			samples = samples + sSamples
 			footTime = footTime + sFootT
@@ -3463,10 +3766,15 @@ local chapterSessionCache = setmetatable({}, { __mode = "k" })
 
 function ns.Replay:CollectChapters(sessions)
 	local visits = {}
+	local visitsOrdered = true
 	local open
 	local function closeVisit()
 		if not open then
 			return
+		end
+		local prev = visits[#visits]
+		if prev and (open.first < prev.first or open.last < prev.last) then
+			visitsOrdered = false
 		end
 		visits[#visits + 1] = open
 		open = nil
@@ -3481,9 +3789,10 @@ function ns.Replay:CollectChapters(sessions)
 	local live = ns.DB.session
 	local function extractSession(session)
 		local pts, evs = ns.DB:TrackCounts(session)
+		local rgen = ns.DB:TrackGen(session)
 		local canCache = session ~= live
 		local cached = canCache and chapterSessionCache[session]
-		if cached and cached.pts == pts and cached.evs == evs then
+		if cached and cached.pts == pts and cached.evs == evs and cached.rgen == rgen then
 			return cached
 		end
 		local sVisits = {}
@@ -3497,7 +3806,7 @@ function ns.Replay:CollectChapters(sessions)
 		end
 		local sEvents = {}
 		local sWork = {}
-		local track = ns.DB:ReadTrack(session)
+		local track = self:PeekReplayTrack(session, nil, true) or ns.DB:ReadTrack(session)
 		local modes = track.mode
 		if not modes or #modes < #track.t then
 			modes = self:InferModes(track)
@@ -3509,7 +3818,12 @@ function ns.Replay:CollectChapters(sessions)
 			if not mapID or mode == ns.Travel.FLIGHT then
 				closeLocal()
 			elseif sOpen and sOpen.map == mapID then
-				sOpen.last = t
+				if t < sOpen.first then
+					sOpen.first = t
+				end
+				if t > sOpen.last then
+					sOpen.last = t
+				end
 			else
 				closeLocal()
 				sOpen = { map = mapID, first = t, last = t, work = false }
@@ -3545,35 +3859,54 @@ function ns.Replay:CollectChapters(sessions)
 				}
 			end
 		end
-		local entry = { pts = pts, evs = evs, visits = sVisits, work = sWork, events = sEvents }
+		local entry = { pts = pts, evs = evs, rgen = rgen, visits = sVisits, work = sWork, events = sEvents }
 		if canCache then
 			chapterSessionCache[session] = entry
 		end
 		return entry
 	end
+	local workVisitStart = 1
 	for s = 1, #sessions do
 		local entry = extractSession(sessions[s])
 		local sVisits = entry.visits
 		for i = 1, #sVisits do
 			local sv = sVisits[i]
 			if open and open.map == sv.map then
-				open.last = sv.last
+				if sv.first < open.first then
+					open.first = sv.first
+				end
+				if sv.last > open.last then
+					open.last = sv.last
+				end
 			else
 				closeVisit()
 				open = { map = sv.map, first = sv.first, last = sv.last, work = false }
 			end
 		end
 		local sWork = entry.work
-		for i = 1, #sWork do
-			local w = sWork[i]
-			for v = 1, #visits do
-				local visit = visits[v]
-				if w.t >= visit.first - 30 and w.t <= visit.last + 30 and w.map == visit.map then
-					visit.work = true
+		local nVisits = #visits
+		if #sWork > 0 then
+			if visitsOrdered then
+				local firstWorkT = sWork[1].t
+				while workVisitStart <= nVisits and visits[workVisitStart].last + 30 < firstWorkT do
+					workVisitStart = workVisitStart + 1
 				end
 			end
-			if open and w.t >= open.first - 30 and w.t <= open.last + 30 and w.map == open.map then
-				open.work = true
+			local vStart = visitsOrdered and workVisitStart or 1
+			for i = 1, #sWork do
+				local w = sWork[i]
+				local wt = w.t
+				for v = vStart, nVisits do
+					local visit = visits[v]
+					if wt >= visit.first - 30 and wt <= visit.last + 30 and w.map == visit.map then
+						visit.work = true
+					elseif visitsOrdered and visit.first - 30 > wt then
+						break
+					end
+				end
+				if open and wt >= open.first - 30 and wt <= open.last + 30 and w.map == open.map then
+					open.work = true
+				end
 			end
 		end
 		local sEvents = entry.events
@@ -4349,6 +4682,9 @@ function ns.Replay:ClearOverlay()
 	end
 	if self.dot then
 		self.dot:Hide()
+	end
+	if not self:MapShown() and not (self.frame and self.frame:IsShown()) then
+		self:ClearTrackWindow()
 	end
 end
 
@@ -5836,6 +6172,7 @@ function ns.Replay:OnUpdate(_, elapsed)
 		self:FollowPlayhead()
 		self:UpdateDot()
 		self:UpdateReadout()
+		self:PrefetchReplayTracks(self.sessions, self.playhead)
 		self.trailDirty = true
 		-- Land the final frame (level-up ring, tip segment) without waiting on the throttle.
 		if reachedEnd and self.route then
@@ -5890,6 +6227,7 @@ function ns.Replay:HookMap()
 		ns.Replay:HideMapLegend()
 		ns.Replay:ClearOverlay()
 		ns.Replay.pathBuf = nil
+		ns.Replay:ClearTrackWindow()
 	end)
 	local canvas = self:Canvas()
 	if canvas then
@@ -6453,6 +6791,7 @@ function ns.Replay:CreateFrame()
 		-- Closing replay keeps the route on when it was on, and drops past /
 		-- other-character browse so a later standalone map shows the live trail.
 		ns.Replay:UseCurrentTrailOutsidePanel()
+		ns.Replay:ClearTrackWindow()
 	end)
 	frame:SetScript("OnUpdate", function(self, elapsed)
 		ns.Replay:OnUpdate(self, elapsed)

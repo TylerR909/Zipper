@@ -800,6 +800,7 @@ function ns.DB:CopyLegacy(source, journey)
 	if type(source.sizeLog) == "table" then
 		journey.sizeLog = source.sizeLog
 	end
+	journey.prunedTo = nil
 	return #journey.sessions > 0
 end
 
@@ -1433,7 +1434,7 @@ end
 
 function ns.DB:Flush()
 	self:EnsureStore()
-	self:PruneIdleCompany(false)
+	self:PruneIdleCompany(false, true)
 	local packed = {}
 	for _, journey in pairs(ZipperDB.journeys) do
 		if HasBody(journey) then
@@ -1529,6 +1530,14 @@ function ns.DB:LoadedTrack(session, host)
 	return nil
 end
 
+function ns.DB:RawTrack(session, host)
+	host = host or self:HostFor(session)
+	if not session or not host or type(host.tracks) ~= "table" then
+		return nil
+	end
+	return host.tracks[session.id]
+end
+
 -- Read a session's track without pinning a packed Z3 string into host.tracks.
 -- Live/already-unpacked tracks return their existing table; packed history
 -- unpacks transiently so charts and summaries do not retain ~20+ MB of tables.
@@ -1548,6 +1557,17 @@ function ns.DB:ReadTrack(session, host)
 end
 
 local trackHeaderCache = setmetatable({}, { __mode = "k" })
+local sessionRepackGen = setmetatable({}, { __mode = "k" })
+
+local function BumpTrackGen(session)
+	if type(session) == "table" then
+		sessionRepackGen[session] = (sessionRepackGen[session] or 0) + 1
+	end
+end
+
+function ns.DB:TrackGen(session)
+	return (session and sessionRepackGen[session]) or 0
+end
 
 function ns.DB:TrackCounts(session, host)
 	host = host or self:HostFor(session)
@@ -1682,13 +1702,20 @@ function ns.DB:ReadEvents(session, host)
 end
 
 -- Locate the sample(s) bracketing `epoch` in one session without pinning a packed track.
+-- Optional `preloaded` supplies an already-unpacked track table (e.g. from Replay's bounded LRU).
 -- Returns status ("before", "inside", "after", "empty") plus (map1, x1, y1, t1, map2, x2, y2, t2, prevMap, prevX, prevY, prevT).
-function ns.DB:SessionPointAt(session, epoch, host)
-	host = host or self:HostFor(session)
-	if not session or not host or type(host.tracks) ~= "table" then
+function ns.DB:SessionPointAt(session, epoch, host, preloaded)
+	if not session then
 		return "empty"
 	end
-	local raw = host.tracks[session.id]
+	local raw = (type(preloaded) == "table" and type(preloaded.t) == "table") and preloaded or nil
+	if not raw then
+		host = host or self:HostFor(session)
+		if not host or type(host.tracks) ~= "table" then
+			return "empty"
+		end
+		raw = host.tracks[session.id]
+	end
 	local origin = session.s or 0
 	local scale = ns.COORD_SCALE
 	if type(raw) == "table" then
@@ -1929,6 +1956,9 @@ function ns.DB:NoteLevelUp(level, now)
 	return true
 end
 
+local mapAtCache = setmetatable({}, { __mode = "k" })
+local MAP_AT_CACHE_CAP = 16
+
 function ns.DB:MapAt(journey, when)
 	local sessions = journey and journey.sessions
 	if type(sessions) ~= "table" or type(when) ~= "number" then
@@ -1960,69 +1990,89 @@ function ns.DB:MapAt(journey, when)
 						end
 					end
 				elseif type(raw) == "string" and raw:sub(1, 3) == "Z3:" then
-					local bytes = Decode64(raw, 4)
-					if bytes:byte(1) == 90 and bytes:byte(2) == 51 then
-						local index = 3
-						local count, events
-						count, index = ReadVar(bytes, index)
-						events, index = ReadVar(bytes, index)
-						local bestIdx, bestAt = nil, foundAt
-						local prev = 0
-						for n = 1, count do
-							local delta
-							delta, index = ReadVar(bytes, index)
-							prev = prev + delta
-							local at = session.s + prev
-							if at <= when + 1 and (not bestAt or at >= bestAt) then
-								bestAt = at
-								bestIdx = n
-							end
+					local pts, evs = self:TrackCounts(session, journey)
+					local rgen = self:TrackGen(session)
+					local slot = mapAtCache[session]
+					if not slot or slot.pts ~= pts or slot.evs ~= evs or slot.rgen ~= rgen then
+						slot = { pts = pts, evs = evs, rgen = rgen, byTime = {}, count = 0 }
+						mapAtCache[session] = slot
+					end
+					local hit = slot.byTime[when]
+					if hit ~= nil then
+						if hit.m and (not foundAt or hit.at >= foundAt) then
+							foundAt = hit.at
+							found = hit.m
 						end
-						local prevM = 0
-						local lastNonZeroM, lastNonZeroAt = nil, nil
-						-- Walk m; if bestIdx has mapID 0, keep the latest non-zero map before when+1.
-						if bestIdx then
+					else
+						local sFound, sFoundAt
+						local bytes = Decode64(raw, 4)
+						if bytes:byte(1) == 90 and bytes:byte(2) == 51 then
+							local index = 3
+							local count, events
+							count, index = ReadVar(bytes, index)
+							events, index = ReadVar(bytes, index)
+							local bestIdx, bestAt
+							local prev = 0
 							for n = 1, count do
 								local delta
 								delta, index = ReadVar(bytes, index)
-								prevM = prevM + Unzig(delta)
-								if n == bestIdx and prevM ~= 0 then
-									lastNonZeroM = prevM
-									lastNonZeroAt = bestAt
+								prev = prev + delta
+								local at = session.s + prev
+								if at <= when + 1 and (not bestAt or at >= bestAt) then
+									bestAt = at
+									bestIdx = n
 								end
 							end
-						else
-							for _ = 1, count do
-								index = SkipVar(bytes, index)
-							end
-						end
-						if lastNonZeroM and (not foundAt or lastNonZeroAt >= foundAt) then
-							foundAt = lastNonZeroAt
-							found = lastNonZeroM
-						end
-						if events > 0 then
-							for _ = 1, count * 2 do
-								index = SkipVar(bytes, index)
-							end
-							index = SkipRuns(bytes, index, count)
-							index = SkipRuns(bytes, index, count)
-							local prevEt = 0
-							for _ = 1, events do
-								local delta, _, mapID
-								delta, index = ReadVar(bytes, index)
-								prevEt = prevEt + delta
-								_, index = ReadVar(bytes, index)
-								mapID, index = ReadVar(bytes, index)
-								index = SkipVar(bytes, index)
-								index = SkipVar(bytes, index)
-								index = SkipVar(bytes, index)
-								local m = Unzig(mapID)
-								local at = session.s + prevEt
-								if at <= when + 1 and (not foundAt or at >= foundAt) and m ~= 0 then
-									foundAt = at
-									found = m
+							local prevM = 0
+							if bestIdx then
+								for n = 1, count do
+									local delta
+									delta, index = ReadVar(bytes, index)
+									prevM = prevM + Unzig(delta)
+									if n == bestIdx and prevM ~= 0 then
+										sFound = prevM
+										sFoundAt = bestAt
+									end
+								end
+							else
+								for _ = 1, count do
+									index = SkipVar(bytes, index)
 								end
 							end
+							if events > 0 then
+								for _ = 1, count * 2 do
+									index = SkipVar(bytes, index)
+								end
+								index = SkipRuns(bytes, index, count)
+								index = SkipRuns(bytes, index, count)
+								local prevEt = 0
+								for _ = 1, events do
+									local delta, _, mapID
+									delta, index = ReadVar(bytes, index)
+									prevEt = prevEt + delta
+									_, index = ReadVar(bytes, index)
+									mapID, index = ReadVar(bytes, index)
+									index = SkipVar(bytes, index)
+									index = SkipVar(bytes, index)
+									index = SkipVar(bytes, index)
+									local m = Unzig(mapID)
+									local at = session.s + prevEt
+									if at <= when + 1 and (not sFoundAt or at >= sFoundAt) and m ~= 0 then
+										sFoundAt = at
+										sFound = m
+									end
+								end
+							end
+						end
+						if slot.count >= MAP_AT_CACHE_CAP then
+							slot.byTime = {}
+							slot.count = 0
+						end
+						slot.byTime[when] = { m = sFound or false, at = sFoundAt or 0 }
+						slot.count = slot.count + 1
+						if sFound and (not foundAt or sFoundAt >= foundAt) then
+							foundAt = sFoundAt
+							found = sFound
 						end
 					end
 				end
@@ -3103,6 +3153,7 @@ function ns.DB:RemoveSession(journey, index)
 	self.eventGen = (self.eventGen or 0) + 1
 	self.companyGen = (self.companyGen or 0) + 1
 	self.keptSpanCache = nil
+	journey.prunedTo = nil
 	return true
 end
 
@@ -4372,8 +4423,15 @@ function ns.DB:CloseInstance(session, extra)
 	local ok = self:AddEventOn(session, ns.Kind.INSTANCE_LEAVE, mapID, x, y, session.seen or session.s, extra or 0)
 	if wasPacked and session ~= self.session and host and type(host.tracks) == "table" and type(host.tracks[session.id]) == "table" then
 		host.tracks[session.id] = self:PackTrack(host.tracks[session.id])
+		BumpTrackGen(session)
 	end
 	return ok
+end
+
+local function ClampPrunedTo(journey, when)
+	if type(journey) == "table" and type(journey.prunedTo) == "number" and type(when) == "number" and when <= journey.prunedTo then
+		journey.prunedTo = when - 1
+	end
 end
 
 -- Company is a time span per person, not a pile of counters.
@@ -4455,6 +4513,8 @@ function ns.DB:SealStaleCompany(now)
 					stop = start
 				end
 				spans[#spans + 1] = stop
+				ClampPrunedTo(journey, start)
+				ClampPrunedTo(journey, stop)
 			end
 		end
 	end
@@ -4475,6 +4535,8 @@ function ns.DB:CloseCompany(now)
 				stop = start
 			end
 			spans[#spans + 1] = stop
+			ClampPrunedTo(journey, start)
+			ClampPrunedTo(journey, stop)
 			changed = true
 		end
 	end
@@ -4497,6 +4559,8 @@ function ns.DB:CloseMember(guid, when)
 		when = startAt
 	end
 	spans[#spans + 1] = when
+	ClampPrunedTo(journey, startAt)
+	ClampPrunedTo(journey, when)
 	return true
 end
 
@@ -4544,6 +4608,8 @@ function ns.DB:ApplyRoster(members, now)
 				stop = start
 			end
 			spans[#spans + 1] = stop
+			ClampPrunedTo(journey, start)
+			ClampPrunedTo(journey, stop)
 			changed = true
 		end
 	end
@@ -4558,9 +4624,12 @@ function ns.DB:ApplyRoster(members, now)
 				local last = spans[#spans]
 				if type(last) == "number" and now >= last and (now - last) <= ns.CONTINUE_SECONDS then
 					spans[#spans] = nil
+					ClampPrunedTo(journey, spans[#spans])
+					ClampPrunedTo(journey, last)
 					changed = true
 				else
 					spans[#spans + 1] = now
+					ClampPrunedTo(journey, now)
 					joined[#joined + 1] = guid
 					changed = true
 				end
@@ -4591,26 +4660,87 @@ function ns.DB:CoveringStart(spans, when, liveEnd)
 	return nil
 end
 
+local sessionWorkCache = setmetatable({}, { __mode = "k" })
+
+local function HasTimeInRange(list, lo, hi)
+	local n = list and #list or 0
+	if n == 0 or lo > hi then
+		return false
+	end
+	local l, r = 1, n
+	while l <= r do
+		local mid = math.floor((l + r) / 2)
+		local v = list[mid]
+		if v < lo then
+			l = mid + 1
+		elseif v > hi then
+			r = mid - 1
+		else
+			return true
+		end
+	end
+	return false
+end
+
+local function SessionWorkIndex(self, journey, session)
+	if session == self.session then
+		return nil
+	end
+	local _, evs = self:TrackCounts(session, journey)
+	local rgen = self:TrackGen(session)
+	local cached = sessionWorkCache[session]
+	if cached and cached.evs == evs and cached.rgen == rgen then
+		return cached
+	end
+	local work, kept, groups = {}, {}, {}
+	if evs > 0 then
+		local origin = session.s or 0
+		local keptFlag = self.GROUP_KEPT
+		self:EachEvent(journey, session, function(offset, kind, _, _, _, extra)
+			local when = origin + (offset or 0)
+			if self:CompanyQualifies(kind) then
+				work[#work + 1] = when
+			end
+			if kind == ns.Kind.GROUP then
+				groups[#groups + 1] = when
+				if (extra or 0) >= keptFlag then
+					kept[#kept + 1] = when
+				end
+			end
+		end)
+	end
+	cached = { evs = evs, rgen = rgen, work = work, kept = kept, groups = groups }
+	sessionWorkCache[session] = cached
+	return cached
+end
+
 function ns.DB:RangeHasWork(journey, startAt, stopAt)
 	local sessions = journey and journey.sessions
 	if type(sessions) ~= "table" or type(startAt) ~= "number" or type(stopAt) ~= "number" then
 		return false
 	end
-	local found = false
 	for i = 1, #sessions do
 		local session = sessions[i]
 		if type(session) == "table" and type(session.s) == "number" and session.s <= stopAt then
 			local stop = (session == self.session) and self:Now() or (session.seen or session.s)
 			if stop >= startAt - 2 then
-				self:EachEvent(journey, session, function(offset, kind)
-					local when = session.s + (offset or 0)
-					if when >= startAt and when <= stopAt and self:CompanyQualifies(kind) then
-						found = true
+				local idx = SessionWorkIndex(self, journey, session)
+				if idx then
+					if HasTimeInRange(idx.work, startAt, stopAt) then
 						return true
 					end
-				end)
-				if found then
-					return true
+				else
+					local found = false
+					self:EachEvent(journey, session, function(offset, kind)
+						local when = session.s + (offset or 0)
+						if when >= startAt and when <= stopAt and self:CompanyQualifies(kind) then
+							found = true
+							return true
+						end
+					end)
+					if found then
+						return true
+					end
 				end
 			end
 		end
@@ -4623,23 +4753,30 @@ function ns.DB:HasKeptMarker(journey, startAt)
 	if type(sessions) ~= "table" or type(startAt) ~= "number" then
 		return false
 	end
-	local found = false
 	for i = 1, #sessions do
 		local session = sessions[i]
 		if type(session) == "table" and type(session.s) == "number" and session.s <= startAt + 2 then
 			local stop = (session == self.session) and self:Now() or (session.seen or session.s)
 			if stop >= startAt - 2 then
-				self:EachEvent(journey, session, function(offset, kind, _, _, _, extra)
-					if kind == ns.Kind.GROUP then
-						local when = session.s + (offset or 0)
-						if (extra or 0) >= self.GROUP_KEPT and math.abs(when - startAt) <= 2 then
-							found = true
-							return true
-						end
+				local idx = SessionWorkIndex(self, journey, session)
+				if idx then
+					if HasTimeInRange(idx.kept, startAt - 2, startAt + 2) then
+						return true
 					end
-				end)
-				if found then
-					return true
+				else
+					local found = false
+					self:EachEvent(journey, session, function(offset, kind, _, _, _, extra)
+						if kind == ns.Kind.GROUP then
+							local when = session.s + (offset or 0)
+							if (extra or 0) >= self.GROUP_KEPT and math.abs(when - startAt) <= 2 then
+								found = true
+								return true
+							end
+						end
+					end)
+					if found then
+						return true
+					end
 				end
 			end
 		end
@@ -4651,6 +4788,10 @@ function ns.DB:SpanWorthKeeping(journey, guid, startAt, stopAt, isOpen)
 	local people = ZipperDB and ZipperDB.people
 	local row = type(people) == "table" and people[guid] or nil
 	if type(row) == "table" and type(row.ok) == "number" and math.abs(row.ok - startAt) <= 2 then
+		return true
+	end
+	if not isOpen and type(journey) == "table" and type(stopAt) == "number"
+		and type(journey.prunedTo) == "number" and stopAt <= journey.prunedTo then
 		return true
 	end
 	local cache, cacheKey
@@ -4886,8 +5027,10 @@ function ns.DB:WriteJoinMarker(when)
 	local wrote = self:AddEventOn(session, ns.Kind.GROUP, mapID, x, y, when, count + self.GROUP_KEPT)
 	if wasPacked and session ~= self.session and type(journey.tracks) == "table" and type(journey.tracks[session.id]) == "table" then
 		journey.tracks[session.id] = self:PackTrack(journey.tracks[session.id])
+		BumpTrackGen(session)
 	end
 	if wrote then
+		ClampPrunedTo(journey, when)
 		self.joinMarkerDone[when] = true
 	end
 	return wrote
@@ -4966,59 +5109,72 @@ function ns.DB:CreditCompany(when)
 end
 
 local function MarkerNear(when, starts)
-	for i = 1, #starts do
-		if math.abs(starts[i] - when) <= 2 then
-			return true
-		end
-	end
-	return false
+	return HasTimeInRange(starts, when - 2, when + 2)
 end
 
-local function DropIdleMarkers(self, journey, starts)
+local function DropIdleMarkers(self, journey, starts, skipBefore)
 	local sessions = journey.sessions
 	if type(sessions) ~= "table" then
 		return
 	end
+	table.sort(starts)
 	for i = 1, #sessions do
 		local session = sessions[i]
 		if type(session) == "table" and type(session.s) == "number" and journey.tracks and journey.tracks[session.id] then
-			local needsDrop = false
-			self:EachEvent(journey, session, function(offset, kind)
-				if kind == ns.Kind.GROUP then
-					local when = session.s + (offset or 0)
-					if not MarkerNear(when, starts) then
-						needsDrop = true
-						return true
+			local stop = session.seen or session.s
+			local canSkip = skipBefore and session ~= self.session and type(stop) == "number" and stop <= skipBefore
+			if not canSkip then
+				local needsDrop = false
+				local idx = SessionWorkIndex(self, journey, session)
+				if idx then
+					local groups = idx.groups
+					for g = 1, #groups do
+						if not MarkerNear(groups[g], starts) then
+							needsDrop = true
+							break
+						end
 					end
+				else
+					self:EachEvent(journey, session, function(offset, kind)
+						if kind == ns.Kind.GROUP then
+							local when = session.s + (offset or 0)
+							if not MarkerNear(when, starts) then
+								needsDrop = true
+								return true
+							end
+						end
+					end)
 				end
-			end)
-			if needsDrop then
-				local wasPacked = type(journey.tracks[session.id]) == "string"
-				local track = self:Track(session, journey)
-				local et, ek, em, ex, ey, ea = {}, {}, {}, {}, {}, {}
-				local count = 0
-				for n = 1, #(track.ek or {}) do
-					local kind = track.ek[n]
-					local when = session.s + (track.et[n] or 0)
-					if kind ~= ns.Kind.GROUP or MarkerNear(when, starts) then
-						count = count + 1
-						et[count] = track.et[n]
-						ek[count] = kind
-						em[count] = track.em[n]
-						ex[count] = track.ex[n]
-						ey[count] = track.ey[n]
-						ea[count] = track.ea[n]
+				if needsDrop then
+					local wasPacked = type(journey.tracks[session.id]) == "string"
+					local track = self:Track(session, journey)
+					local et, ek, em, ex, ey, ea = {}, {}, {}, {}, {}, {}
+					local count = 0
+					for n = 1, #(track.ek or {}) do
+						local kind = track.ek[n]
+						local when = session.s + (track.et[n] or 0)
+						if kind ~= ns.Kind.GROUP or MarkerNear(when, starts) then
+							count = count + 1
+							et[count] = track.et[n]
+							ek[count] = kind
+							em[count] = track.em[n]
+							ex[count] = track.ex[n]
+							ey[count] = track.ey[n]
+							ea[count] = track.ea[n]
+						end
 					end
+					track.et, track.ek, track.em = et, ek, em
+					track.ex, track.ey, track.ea = ex, ey, ea
+					if wasPacked and session ~= self.session then
+						journey.tracks[session.id] = self:PackTrack(track)
+						BumpTrackGen(session)
+					end
+					sessionWorkCache[session] = nil
+					self.eventGen = (self.eventGen or 0) + 1
+					self.companyGen = (self.companyGen or 0) + 1
+					self.keptSpanCache = nil
+					self.joinMarkerDone = nil
 				end
-				track.et, track.ek, track.em = et, ek, em
-				track.ex, track.ey, track.ea = ex, ey, ea
-				if wasPacked and session ~= self.session then
-					journey.tracks[session.id] = self:PackTrack(track)
-				end
-				self.eventGen = (self.eventGen or 0) + 1
-				self.companyGen = (self.companyGen or 0) + 1
-				self.keptSpanCache = nil
-				self.joinMarkerDone = nil
 			end
 		end
 	end
@@ -5026,7 +5182,7 @@ end
 
 -- closedOnly leaves an open stretch in memory so a later quest can still claim it.
 -- A full prune runs on login and on logout, after open stretches have been closed.
-function ns.DB:PruneIdleCompany(closedOnly)
+function ns.DB:PruneIdleCompany(closedOnly, includeLive)
 	self:EnsureStore()
 	local journeys = ZipperDB.journeys
 	if type(journeys) ~= "table" then
@@ -5062,6 +5218,7 @@ function ns.DB:PruneIdleCompany(closedOnly)
 			end
 			local starts = {}
 			local journeyDropped = false
+			local minOpenStart
 			for guid, spans in pairs(with) do
 				if type(spans) == "table" then
 					local fresh = {}
@@ -5083,6 +5240,8 @@ function ns.DB:PruneIdleCompany(closedOnly)
 							starts[#starts + 1] = startAt
 							if not open then
 								fresh[#fresh + 1] = stopAt
+							elseif not minOpenStart or startAt < minOpenStart then
+								minOpenStart = startAt
 							end
 						else
 							journeyDropped = true
@@ -5105,7 +5264,27 @@ function ns.DB:PruneIdleCompany(closedOnly)
 				anyDropped = true
 			end
 			if journeyDropped or not closedOnly then
-				DropIdleMarkers(self, journey, starts)
+				local skipBefore = (not journeyDropped) and journey.prunedTo or nil
+				DropIdleMarkers(self, journey, starts, skipBefore)
+			end
+			if not closedOnly then
+				local sessions = journey.sessions
+				local watermark
+				if type(sessions) == "table" then
+					for s = 1, #sessions do
+						local session = sessions[s]
+						if type(session) == "table" and (includeLive or session ~= self.session) then
+							local stop = session.seen or session.s
+							if type(stop) == "number" and (not watermark or stop > watermark) then
+								watermark = stop
+							end
+						end
+					end
+				end
+				if watermark and minOpenStart and (minOpenStart - 3) < watermark then
+					watermark = minOpenStart - 3
+				end
+				journey.prunedTo = watermark
 			end
 		end
 	end
@@ -5287,9 +5466,10 @@ local function SessionDoorEvents(self, journey, session)
 	if evs <= 0 then
 		return nil
 	end
+	local rgen = self:TrackGen(session)
 	if session ~= live then
 		local cached = sessionDoorCache[session]
-		if cached and cached.evs == evs then
+		if cached and cached.evs == evs and cached.rgen == rgen then
 			return cached.doors
 		end
 	end
@@ -5303,7 +5483,7 @@ local function SessionDoorEvents(self, journey, session)
 		end
 	end)
 	if session ~= live then
-		sessionDoorCache[session] = { evs = evs, doors = doors }
+		sessionDoorCache[session] = { evs = evs, rgen = rgen, doors = doors }
 	end
 	return doors
 end
@@ -5412,6 +5592,8 @@ local function KeptSpans(self, journey, guid, spans, liveEnd)
 	return copy
 end
 
+local sessionCompanyCache = setmetatable({}, { __mode = "k" })
+
 function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 	local list = {}
 	local with = journey and journey.with
@@ -5502,26 +5684,92 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 				end
 			end
 			if #activeRows > 0 then
-				-- Also capture door events in the same pass so closed sessions never decode twice.
-				local cacheDoors = session ~= live and not sessionDoorCache[session]
-				local doors = cacheDoors and {} or nil
 				local _, evs = self:TrackCounts(session, journey)
-				local instType = nil
-				self:EachEvent(journey, session, function(offset, kind, mapID, _, _, extra)
-					local when = session.s + (offset or 0)
-					if kind == ns.Kind.INSTANCE_ENTER then
-						instType = self:ReadInstance(extra)
-					elseif kind == ns.Kind.INSTANCE_LEAVE then
-						instType = nil
-					end
-					if cacheDoors and (kind == ns.Kind.INSTANCE_ENTER or kind == ns.Kind.INSTANCE_LEAVE or kind == ns.Kind.BOSS) then
-						doors[#doors + 1] = when
-						doors[#doors + 1] = kind
-						doors[#doors + 1] = mapID or 0
-						doors[#doors + 1] = extra or 0
-					end
-					if when >= startAt and when <= stopAt then
+				local rgen = self:TrackGen(session)
+				local cached = session ~= live and sessionCompanyCache[session]
+				local events
+				if cached and cached.evs == evs and cached.rgen == rgen then
+					events = cached.events
+				else
+					-- Capture door events in the same pass so closed sessions never decode twice.
+					local doorCached = session ~= live and sessionDoorCache[session]
+					local cacheDoors = session ~= live and (not doorCached or doorCached.evs ~= evs or doorCached.rgen ~= rgen)
+					local doors = cacheDoors and {} or nil
+					local instType = nil
+					local built = session ~= live and {} or nil
+					self:EachEvent(journey, session, function(offset, kind, mapID, _, _, extra)
+						local when = session.s + (offset or 0)
+						if kind == ns.Kind.INSTANCE_ENTER then
+							instType = self:ReadInstance(extra)
+						elseif kind == ns.Kind.INSTANCE_LEAVE then
+							instType = nil
+						end
+						if cacheDoors and (kind == ns.Kind.INSTANCE_ENTER or kind == ns.Kind.INSTANCE_LEAVE or kind == ns.Kind.BOSS) then
+							doors[#doors + 1] = when
+							doors[#doors + 1] = kind
+							doors[#doors + 1] = mapID or 0
+							doors[#doors + 1] = extra or 0
+						end
 						if kind == ns.Kind.QUEST_TURNIN or kind == ns.Kind.QUEST_ACCEPT or kind == ns.Kind.KILL or kind == ns.Kind.BOSS or kind == ns.Kind.DEATH then
+							local flags = 0
+							if kind == ns.Kind.KILL then
+								local _, elite, rare = self:ReadKill(extra)
+								if instType == ns.Instance.PARTY or instType == ns.Instance.RAID then
+									if rare then
+										flags = 2
+									end
+								elseif elite then
+									flags = 1
+								elseif rare then
+									flags = 2
+								end
+							end
+							if built then
+								built[#built + 1] = when
+								built[#built + 1] = kind
+								built[#built + 1] = flags
+							elseif when >= startAt and when <= stopAt then
+								for r = 1, #activeRows do
+									local row = activeRows[r]
+									if SpanCovers(row.spans, when, liveEnd) then
+										if kind == ns.Kind.QUEST_TURNIN then
+											row.quests = row.quests + 1
+										elseif kind == ns.Kind.QUEST_ACCEPT then
+											row.accepts = row.accepts + 1
+										elseif kind == ns.Kind.KILL then
+											row.kills = row.kills + 1
+											if flags == 1 then
+												row.elites = row.elites + 1
+											elseif flags == 2 then
+												row.rares = row.rares + 1
+											end
+										elseif kind == ns.Kind.BOSS then
+											row.bosses = row.bosses + 1
+										elseif kind == ns.Kind.DEATH then
+											row.deaths = row.deaths + 1
+										end
+									end
+								end
+							end
+						end
+					end)
+					if cacheDoors and evs > 0 then
+						sessionDoorCache[session] = { evs = evs, rgen = rgen, doors = doors }
+					end
+					if built then
+						sessionCompanyCache[session] = { evs = evs, rgen = rgen, events = built }
+						events = built
+					end
+				end
+				if events then
+					for e = 1, #events, 3 do
+						local when = events[e]
+						if when > stopAt then
+							break
+						end
+						if when >= startAt then
+							local kind = events[e + 1]
+							local flags = events[e + 2]
 							for r = 1, #activeRows do
 								local row = activeRows[r]
 								if SpanCovers(row.spans, when, liveEnd) then
@@ -5531,14 +5779,9 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 										row.accepts = row.accepts + 1
 									elseif kind == ns.Kind.KILL then
 										row.kills = row.kills + 1
-										local _, elite, rare = self:ReadKill(extra)
-										if instType == ns.Instance.PARTY or instType == ns.Instance.RAID then
-											if rare then
-												row.rares = row.rares + 1
-											end
-										elseif elite then
+										if flags == 1 then
 											row.elites = row.elites + 1
-										elseif rare then
+										elseif flags == 2 then
 											row.rares = row.rares + 1
 										end
 									elseif kind == ns.Kind.BOSS then
@@ -5550,9 +5793,6 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 							end
 						end
 					end
-				end)
-				if cacheDoors and evs > 0 then
-					sessionDoorCache[session] = { evs = evs, doors = doors }
 				end
 			end
 		end

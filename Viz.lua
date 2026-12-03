@@ -658,6 +658,9 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			end
 		end
 		local stop = ns.DB:SessionStop(session) or session.s or 0
+		local clipMode = levelClip
+			and ("L" .. tostring(replay.levelLo or "") .. "-" .. tostring(replay.levelHi or replay.levelLo or ""))
+			or "A"
 		local bits = {
 			activeCharKey,
 			tostring(session.id or index),
@@ -666,6 +669,8 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			tostring(xpSum),
 			tostring(pts),
 			tostring(evs),
+			tostring(ns.DB:TrackGen(session)),
+			clipMode,
 		}
 		for i = 1, #clips do
 			bits[#bits + 1] = tostring(clips[i][1]) .. "-" .. tostring(clips[i][2])
@@ -696,7 +701,8 @@ function ns.Viz:Summarize(replay, sessions, entries)
 						row.span = row.span + seconds
 					end
 				end)
-				local track = ns.DB:ReadTrack(session, activeJourney)
+				local track = (ns.Replay and ns.Replay.PeekReplayTrack and ns.Replay:PeekReplayTrack(session, activeJourney, true))
+					or ns.DB:ReadTrack(session, activeJourney)
 				local modes = track.mode
 				if not modes or #modes < #track.t then
 					modes = replay:InferModes(track)
@@ -993,6 +999,11 @@ function ns.Viz:Summarize(replay, sessions, entries)
 	end
 
 	self.pieces = self.pieces or {}
+	local VIZ_PIECE_CAP = 1200
+	local pieceCount = 0
+	for _ in pairs(self.pieces) do
+		pieceCount = pieceCount + 1
+	end
 	local gen = (self.pieceGen or 0) + 1
 	self.pieceGen = gen
 	for e = 1, #entries do
@@ -1028,7 +1039,22 @@ function ns.Viz:Summarize(replay, sessions, entries)
 							built = entry.piece
 						else
 							built = absorb(session, clips)
-							self.pieces[key] = { piece = built, gen = gen }
+							if pieceCount < VIZ_PIECE_CAP then
+								self.pieces[key] = { piece = built, gen = gen }
+								pieceCount = pieceCount + 1
+							else
+								local evictKey, evictGen
+								for k, v in pairs(self.pieces) do
+									if v.gen ~= gen and (not evictGen or v.gen < evictGen) then
+										evictGen = v.gen
+										evictKey = k
+									end
+								end
+								if evictKey then
+									self.pieces[evictKey] = nil
+									self.pieces[key] = { piece = built, gen = gen }
+								end
+							end
 						end
 					end
 					mergePiece(built, charRow)
@@ -1045,11 +1071,6 @@ function ns.Viz:Summarize(replay, sessions, entries)
 		end
 		return (a.label or "") < (b.label or "")
 	end)
-	for key, entry in pairs(self.pieces) do
-		if entry.gen ~= gen then
-			self.pieces[key] = nil
-		end
-	end
 	local inside = 0
 	for key = ns.Instance.PARTY, ns.Instance.OTHER do
 		inside = inside + (where[key] or 0)
