@@ -2580,13 +2580,15 @@ function ns.Replay:LevelGroups()
 end
 
 function ns.Replay:LevelName(group)
+	local top = group.lvTo or group.lv
+	local inProgress = group.open and type(top) == "number" and top < ns.DB:MaxLevel()
 	if group.lvTo and group.lvTo ~= group.lv then
-		if group.open then
+		if inProgress then
 			return string.format(L["Lv %d–%d (so far)"], group.lv, group.lvTo)
 		end
 		return string.format(L["Lv %d–%d"], group.lv, group.lvTo)
 	end
-	if group.open then
+	if inProgress then
 		return string.format(L["Lv %d (so far)"], group.lv)
 	end
 	return string.format(L["Lv %d"], group.lv)
@@ -2597,6 +2599,9 @@ function ns.Replay:LevelIsOpen(lo, hi)
 		return false
 	end
 	hi = hi or lo
+	if type(hi) == "number" and hi >= ns.DB:MaxLevel() then
+		return false
+	end
 	local groups = self:LevelGroups()
 	for i = 1, #groups do
 		local group = groups[i]

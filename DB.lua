@@ -2778,6 +2778,10 @@ local function SafeMaxLevel()
 	return 60
 end
 
+function ns.DB:MaxLevel()
+	return SafeMaxLevel()
+end
+
 local function MergeSpansDuration(spans, t0, t1)
 	if #spans == 0 or not t0 or not t1 or t1 <= t0 then
 		return 0
