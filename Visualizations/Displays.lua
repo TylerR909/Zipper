@@ -1004,6 +1004,18 @@ local function DrawStacks(viz, rows, parts, footer, share, clock)
 	DrawFoot(viz, footer, y)
 end
 
+local function ZoneBarColor(instType)
+	if instType and ns.Viz and ns.Viz.WhereOrder then
+		local order = ns.Viz.WhereOrder
+		for i = 1, #order do
+			if order[i].key == instType then
+				return order[i].r, order[i].g, order[i].b
+			end
+		end
+	end
+	return ZONE_R, ZONE_G, ZONE_B
+end
+
 -- Time is the bar. Kills and turn-ins stay numbers, because they are not hours.
 local function DrawZones(viz, zones, footer)
 	local shown = {}
@@ -1063,7 +1075,12 @@ local function DrawZones(viz, zones, footer)
 		name:SetPoint("TOPLEFT", 0, -y)
 		name:SetWidth(nameW - 4)
 		name:SetTextColor(0.93, 0.90, 0.78)
-		local label = ns.Replay:PlaceName(row.map)
+		local label
+		if row.instType then
+			label = ns.Replay:InstanceName(row.inst, row.instType)
+		else
+			label = ns.Replay:PlaceName(row.map)
+		end
 		name:SetText(label or L["Unknown zone"])
 		if seconds > 0 and maxSeconds > 0 then
 			local bar = viz:Bar()
@@ -1073,7 +1090,8 @@ local function DrawZones(viz, zones, footer)
 			end
 			bar:SetPoint("TOPLEFT", nameW, -(y + 3))
 			bar:SetSize(w, 8)
-			bar:SetVertexColor(ZONE_R, ZONE_G, ZONE_B, 1)
+			local r, g, b = ZoneBarColor(row.instType)
+			bar:SetVertexColor(r, g, b, 1)
 		end
 		local clock = viz:Font()
 		clock:SetPoint("TOPRIGHT", viz.content, "TOPLEFT", clockRight, -y)

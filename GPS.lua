@@ -782,15 +782,27 @@ function ns.GPS:SyncInstance()
 		self:ReconcileInstance()
 		return
 	end
+	local extra = inst and self:InstanceExtra(inst) or nil
 	if inst == self.instance then
-		return
+		if not inst then
+			return
+		end
+		local _, prevID = ns.DB:ReadInstance(self.instanceExtra)
+		local _, nextID = ns.DB:ReadInstance(extra)
+		if nextID == 0 or nextID == prevID then
+			return
+		end
+		if prevID == 0 then
+			self.instanceExtra = extra
+			return
+		end
 	end
 	local prevInst = self.instance
 	if prevInst then
 		self:MarkAny(Kind.INSTANCE_LEAVE, self.instanceExtra or prevInst)
 	end
 	self.instance = inst
-	self.instanceExtra = inst and self:InstanceExtra(inst) or nil
+	self.instanceExtra = extra
 	if prevInst == ns.Instance.PVP or prevInst == ns.Instance.ARENA then
 		self:ResolvePendingDeathRecaps(false)
 	end

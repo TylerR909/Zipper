@@ -125,12 +125,12 @@ local function LevelMarks(sessions, dings, journey)
 	return SortDings(dings)
 end
 
-local function InstanceType(extra)
-	local kind = ns.DB:ReadInstance(extra)
+local function ReadInstanceInfo(extra)
+	local kind, instID = ns.DB:ReadInstance(extra)
 	if type(kind) ~= "number" or kind < ns.Instance.PARTY or kind > ns.Instance.OTHER then
-		return ns.Instance.OTHER
+		kind = ns.Instance.OTHER
 	end
-	return kind
+	return kind, (type(instID) == "number" and instID > 0) and instID or 0
 end
 
 local function Overlap(startT, endT, clip0, clip1)
@@ -379,8 +379,20 @@ function ns.Viz:Summarize(replay, sessions, entries)
 		end
 		local row = piece.zones[mapID]
 		if not row then
-			row = { map = mapID, seconds = 0, kills = 0, turnins = 0 }
+			row = { key = mapID, map = mapID, seconds = 0, kills = 0, turnins = 0 }
 			piece.zones[mapID] = row
+		end
+		return row
+	end
+
+	local function instanceZoneRow(instID, instType)
+		instID = tonumber(instID) or 0
+		instType = tonumber(instType) or ns.Instance.OTHER
+		local key = instID > 0 and -instID or -(1000000 + instType)
+		local row = piece.zones[key]
+		if not row then
+			row = { key = key, inst = instID, instType = instType, seconds = 0, kills = 0, turnins = 0 }
+			piece.zones[key] = row
 		end
 		return row
 	end
@@ -574,11 +586,19 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			addNums(into.where, row.where)
 			addNums(into.idleAt, row.idleAt)
 		end
-		for _, row in pairs(src.zones) do
-			local into = zones[row.map]
+		for key, row in pairs(src.zones) do
+			local into = zones[key]
 			if not into then
-				into = { map = row.map, seconds = 0, kills = 0, turnins = 0 }
-				zones[row.map] = into
+				into = {
+					key = key,
+					map = row.map,
+					inst = row.inst,
+					instType = row.instType,
+					seconds = 0,
+					kills = 0,
+					turnins = 0,
+				}
+				zones[key] = into
 			end
 			into.seconds = into.seconds + row.seconds
 			into.kills = into.kills + row.kills
@@ -728,31 +748,6 @@ function ns.Viz:Summarize(replay, sessions, entries)
 						end
 					end
 				end
-				-- Idle does not add a sample, so the gap stays on the map you were
-				-- in. The travel chart drops those gaps. This one keeps them.
-				local function addZoneSeconds(mapID, startT, endT)
-					local row = zoneRow(mapID)
-					if not row then
-						return
-					end
-					local a, spanEnd = Overlap(startT, endT, clip0, clip1)
-					if not a then
-						return
-					end
-					row.seconds = row.seconds + (spanEnd - a)
-				end
-				local sampleCount = #track.t
-				if sampleCount > 0 then
-					local firstAt = session.s + (track.t[1] or 0)
-					addZoneSeconds(track.m[1], session.s, firstAt)
-					for i = 2, sampleCount do
-						local prevAt = session.s + (track.t[i - 1] or 0)
-						local thisAt = session.s + (track.t[i] or 0)
-						addZoneSeconds(track.m[i - 1], prevAt, thisAt)
-					end
-					local lastAt = session.s + (track.t[sampleCount] or 0)
-					addZoneSeconds(track.m[sampleCount], lastAt, stop)
-				end
 				local sampleAt = 1
 				local function mapAt(when)
 					local count = #track.t
@@ -770,7 +765,8 @@ function ns.Viz:Summarize(replay, sessions, entries)
 				end
 				local idleStart, idlePlace
 				local pauseOpen = {}
-				local instStart, instType
+				local instStart, instType, instID
+				local instSpans = {}
 				local roleNow = (type(session.role) == "number" and session.role > 0) and session.role or nil
 				local roleStart = session.s
 				local function addRole(role, startT, endT)
@@ -796,6 +792,30 @@ function ns.Viz:Summarize(replay, sessions, entries)
 				end
 				local function placeNow()
 					return instType or WORLD
+				end
+				local function closeInstance(endT)
+					if not instStart or not instType then
+						instStart, instType, instID = nil, nil, nil
+						return
+					end
+					local a, b = Overlap(instStart, endT, clip0, clip1)
+					if a then
+						local seconds = b - a
+						where[instType] = where[instType] + seconds
+						eachLevel(a, b, session.lv, function(level, slice)
+							local row = whereBucket(level)
+							if row then
+								row.where[instType] = row.where[instType] + slice
+							end
+						end)
+						local zrow = instanceZoneRow(instID, instType)
+						if zrow then
+							zrow.seconds = zrow.seconds + seconds
+						end
+						instSpans[#instSpans + 1] = a
+						instSpans[#instSpans + 1] = b
+					end
+					instStart, instType, instID = nil, nil, nil
 				end
 				local function addIdle(startT, endT, place)
 					local a, b = Overlap(startT, endT, clip0, clip1)
@@ -834,22 +854,15 @@ function ns.Viz:Summarize(replay, sessions, entries)
 					local spec = ns.EventSpec and ns.EventSpec[kind]
 					if kind == Kind.INSTANCE_ENTER then
 						splitIdle(when)
+						if instStart then
+							closeInstance(when)
+						end
 						instStart = when
-						instType = InstanceType(extra)
+						instType, instID = ReadInstanceInfo(extra)
 						idlePlace = placeNow()
 					elseif kind == Kind.INSTANCE_LEAVE and instStart and instType then
 						splitIdle(when)
-						local a, b = Overlap(instStart, when, clip0, clip1)
-						if a then
-							where[instType] = where[instType] + (b - a)
-							eachLevel(a, b, session.lv, function(level, seconds)
-								local row = whereBucket(level)
-								if row then
-									row.where[instType] = row.where[instType] + seconds
-								end
-							end)
-						end
-						instStart, instType = nil, nil
+						closeInstance(when)
 						idlePlace = placeNow()
 					elseif kind == Kind.IDLE and (not extra or extra == 0) then
 						idleStart = when
@@ -900,11 +913,16 @@ function ns.Viz:Summarize(replay, sessions, entries)
 						else
 							bump(level, "solo")
 						end
-						local mapID = track.em and track.em[i]
-						if (not mapID or mapID <= 0) and not instType then
-							mapID = mapAt(when)
+						local zone
+						if instType then
+							zone = instanceZoneRow(instID, instType)
+						else
+							local mapID = track.em and track.em[i]
+							if not mapID or mapID <= 0 then
+								mapID = mapAt(when)
+							end
+							zone = (mapID and mapID > 0) and zoneRow(mapID) or nil
 						end
-						local zone = (mapID and mapID > 0) and zoneRow(mapID) or nil
 						if zone then
 							zone.kills = zone.kills + 1
 						end
@@ -916,11 +934,16 @@ function ns.Viz:Summarize(replay, sessions, entries)
 						turnins[place] = turnins[place] + 1
 						counts.turnins = counts.turnins + 1
 						bump(levelAtForward(when, session.lv), "turnins")
-						local mapID = track.em and track.em[i]
-						if (not mapID or mapID <= 0) and not instType then
-							mapID = mapAt(when)
+						local zone
+						if instType then
+							zone = instanceZoneRow(instID, instType)
+						else
+							local mapID = track.em and track.em[i]
+							if not mapID or mapID <= 0 then
+								mapID = mapAt(when)
+							end
+							zone = (mapID and mapID > 0) and zoneRow(mapID) or nil
 						end
-						local zone = (mapID and mapID > 0) and zoneRow(mapID) or nil
 						if zone then
 							zone.turnins = zone.turnins + 1
 						end
@@ -946,16 +969,54 @@ function ns.Viz:Summarize(replay, sessions, entries)
 					end
 				end
 				if instStart and instType then
-					local a, b = Overlap(instStart, stop, clip0, clip1)
-					if a then
-						where[instType] = where[instType] + (b - a)
-						eachLevel(a, b, session.lv, function(level, seconds)
-							local row = whereBucket(level)
-							if row then
-								row.where[instType] = row.where[instType] + seconds
-							end
-						end)
+					closeInstance(stop)
+				end
+				-- Idle does not add a sample, so the gap stays on the map you were
+				-- in. Instance spans do not add outdoor samples either, so subtract
+				-- them here and credit them to the instance row above instead.
+				local spIdx = 1
+				local spCount = #instSpans
+				local function addZoneSeconds(mapID, startT, endT)
+					local row = zoneRow(mapID)
+					if not row then
+						return
 					end
+					local a, spanEnd = Overlap(startT, endT, clip0, clip1)
+					if not a then
+						return
+					end
+					while spIdx <= spCount and instSpans[spIdx + 1] <= a do
+						spIdx = spIdx + 2
+					end
+					local j = spIdx
+					while j <= spCount and instSpans[j] < spanEnd do
+						local s0, s1 = instSpans[j], instSpans[j + 1]
+						if s0 > a then
+							row.seconds = row.seconds + (s0 - a)
+						end
+						if s1 > a then
+							a = s1
+						end
+						if a >= spanEnd then
+							return
+						end
+						j = j + 2
+					end
+					if a < spanEnd then
+						row.seconds = row.seconds + (spanEnd - a)
+					end
+				end
+				local sampleCount = #track.t
+				if sampleCount > 0 then
+					local firstAt = session.s + (track.t[1] or 0)
+					addZoneSeconds(track.m[1], session.s, firstAt)
+					for i = 2, sampleCount do
+						local prevAt = session.s + (track.t[i - 1] or 0)
+						local thisAt = session.s + (track.t[i] or 0)
+						addZoneSeconds(track.m[i - 1], prevAt, thisAt)
+					end
+					local lastAt = session.s + (track.t[sampleCount] or 0)
+					addZoneSeconds(track.m[sampleCount], lastAt, stop)
 				end
 			end
 		end
@@ -1168,7 +1229,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 		if a.kills ~= b.kills then
 			return a.kills > b.kills
 		end
-		return a.map < b.map
+		return (a.key or 0) < (b.key or 0)
 	end)
 	return {
 		where = where,

@@ -689,8 +689,8 @@ function ns.Replay:AcquireMarker()
 				local info = C_Map.GetMapInfo(pin.mapID)
 				GameTooltip:AddLine((info and info.name) or string.format(L["Map %d"], pin.mapID), 1, 1, 1)
 			elseif (pin.kind == Kind.INSTANCE_ENTER or pin.kind == Kind.INSTANCE_LEAVE) and pin.extra and pin.extra > 0 then
-				local instType = ns.DB:ReadInstance(pin.extra)
-				GameTooltip:AddLine(ns.InstanceName[instType] or L["Instance"], 1, 1, 1)
+				local instType, instanceID = ns.DB:ReadInstance(pin.extra)
+				GameTooltip:AddLine(ns.Replay:InstanceName(instanceID, instType), 1, 1, 1)
 			end
 			if pin.kind ~= Kind.GROUP and pin.when then
 				ns.Replay:AddCompanyLine(GameTooltip, ns.DB.char, pin.when)
@@ -2325,6 +2325,27 @@ function ns.Replay:PlaceName(mapID)
 	return nil
 end
 
+function ns.Replay:InstanceName(instanceID, instType)
+	instanceID = tonumber(instanceID) or 0
+	if instanceID > 0 and GetRealZoneText then
+		self.instanceNames = self.instanceNames or {}
+		local cached = self.instanceNames[instanceID]
+		if cached ~= nil then
+			if cached then
+				return cached
+			end
+		else
+			local name = GetRealZoneText(instanceID)
+			if type(name) == "string" and not (issecretvalue and issecretvalue(name)) and name ~= "" then
+				self.instanceNames[instanceID] = name
+				return name
+			end
+			self.instanceNames[instanceID] = false
+		end
+	end
+	return (instType and ns.InstanceName[instType]) or L["Instance"]
+end
+
 function ns.Replay:SpellTitle(spellID)
 	spellID = tonumber(spellID)
 	if not spellID or spellID <= 0 or not C_Spell or not C_Spell.GetSpellInfo then
@@ -3616,7 +3637,7 @@ end
 
 function ns.Replay:ChapterName(kind, mapID, chapter)
 	if kind == "instance" then
-		local label = ns.InstanceName[chapter and chapter.inst] or L["Dungeon"]
+		local label = self:InstanceName(chapter and chapter.instID, chapter and chapter.inst)
 		if chapter and chapter.tEnd and chapter.tEnd > chapter.t then
 			return label .. " · " .. FormatClock(chapter.tEnd - chapter.t)
 		end
@@ -3715,11 +3736,12 @@ function ns.Replay:InstanceSpans(sessions, oldest, newest)
 							open.tEnd = t
 							spans[#spans + 1] = open
 						end
-						local instType = ns.DB:ReadInstance(extra)
+						local instType, instanceID = ns.DB:ReadInstance(extra)
 						open = {
 							t = t,
 							map = mapID,
 							inst = instType,
+							instID = instanceID,
 							skip = self:InstanceSkips(instType),
 						}
 					elseif kind == Kind.INSTANCE_LEAVE and open then
@@ -3932,6 +3954,7 @@ function ns.Replay:CollectChapters(sessions)
 			map = span.map,
 			kind = "instance",
 			inst = span.inst,
+			instID = span.instID,
 			skip = span.skip,
 		}
 	end
