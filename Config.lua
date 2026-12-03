@@ -1290,6 +1290,15 @@ local CLEANUP_PRESETS = {
 		usesPreCap = true,
 		usesCraftFish = true,
 	},
+	{
+		id = "pvp",
+		label = L["PvP data"],
+		note = L["Removes all tracked rivals, PvP kills, duels, honorable kills, and match records. Regular sessions and paths are kept."],
+		defaultCap = false,
+		usesPreCap = false,
+		usesCraftFish = false,
+		isPvP = true,
+	},
 }
 
 local function CleanupPresetMeta(id)
@@ -1417,7 +1426,7 @@ function ns.Config:CreateCleanupFrame()
 	local prevBtn
 	for i = 1, #CLEANUP_PRESETS do
 		local meta = CLEANUP_PRESETS[i]
-		local btn = MakeCleanupButton(frame, meta.label, 118)
+		local btn = MakeCleanupButton(frame, meta.label, 104)
 		if prevBtn then
 			btn:SetPoint("LEFT", prevBtn, "RIGHT", 6, 0)
 		else
@@ -1600,6 +1609,9 @@ function ns.Config:CreateCleanupFrame()
 	self.cleanupGuardCap = guardCap
 	self.cleanupGuardCraft = guardCraft
 	self.cleanupNote = note
+	self.cleanupColDate = hDate
+	self.cleanupColDur = hDur
+	self.cleanupColReason = hReason
 	self.cleanupScroll = scroll
 	self.cleanupContent = content
 	self.cleanupEmpty = emptyText
@@ -1624,23 +1636,33 @@ function ns.Config:SetCleanupPreset(presetId)
 end
 
 function ns.Config:UpdateCleanupSummary()
+	local meta = CleanupPresetMeta(self.cleanupPreset or "quiet")
 	local matches = self.cleanupMatches or {}
 	local checked = self.cleanupChecked or {}
 	local selected = 0
 	local totalSec = 0
+	local totalRivals = 0
 	local totalBytes = 0
 	for i = 1, #matches do
 		if checked[i] then
 			selected = selected + 1
 			totalSec = totalSec + (matches[i].duration or 0)
+			totalRivals = totalRivals + (matches[i].rivals or 0)
 			totalBytes = totalBytes + (matches[i].bytes or 0)
 		end
 	end
 	if self.cleanupSummary then
-		self.cleanupSummary:SetText(string.format(
-			L["%d of %d selected  |  %s  |  ~%s"],
-			selected, #matches, FormatShortDuration(totalSec), FormatBytes(totalBytes)
-		))
+		if meta.isPvP then
+			self.cleanupSummary:SetText(string.format(
+				L["%d of %d selected  |  %d rivals  |  ~%s"],
+				selected, #matches, totalRivals, FormatBytes(totalBytes)
+			))
+		else
+			self.cleanupSummary:SetText(string.format(
+				L["%d of %d selected  |  %s  |  ~%s"],
+				selected, #matches, FormatShortDuration(totalSec), FormatBytes(totalBytes)
+			))
+		end
 	end
 	if self.cleanupDeleteBtn then
 		if selected > 0 then
@@ -1673,37 +1695,64 @@ function ns.Config:RefreshCleanup()
 	StyleCleanupButton(self.cleanupScopeAll, (self.cleanupScope or "all") == "all")
 	StyleCleanupButton(self.cleanupScopeCur, self.cleanupScope == "current")
 
+	local isPvP = meta.isPvP and true or false
+	local pvpGuardTip = L["Not used when purging PvP data. Sessions and paths are kept; only PvP records are removed."]
+
 	self.cleanupGuardPreCap:SetChecked(meta.usesPreCap and (self.cleanupProtectPreCap ~= false) or false)
 	self.cleanupGuardPreCap:SetEnabled(meta.usesPreCap)
 	self.cleanupGuardPreCap:SetAlpha(meta.usesPreCap and 1 or 0.45)
-	self.cleanupGuardPreCap.tipText = meta.usesPreCap
-		and L["Skip sessions recorded below level 60 so leveling history is not flagged."]
-		or L["Not used by this preset. Inactive and mostly-idle sessions can occur at any level; sessions with XP, kills, quests, or instances are always protected."]
+	self.cleanupGuardPreCap.tipText = isPvP and pvpGuardTip
+		or (meta.usesPreCap
+			and L["Skip sessions recorded below level 60 so leveling history is not flagged."]
+			or L["Not used by this preset. Inactive and mostly-idle sessions can occur at any level; sessions with XP, kills, quests, or instances are always protected."])
 
-	self.cleanupGuardCap:SetChecked(meta.id == "short" or (self.cleanupCap15 and true or false))
-	self.cleanupGuardCap:SetEnabled(meta.id ~= "short")
-	self.cleanupGuardCap:SetAlpha(meta.id ~= "short" and 1 or 0.45)
-	self.cleanupGuardCap.tipText = meta.id == "short"
-		and L["Always on for Short sessions, which only matches sessions under 15 minutes."]
-		or L["Exclude sessions longer than 15 minutes."]
+	local usesCap = not isPvP and meta.id ~= "short"
+	self.cleanupGuardCap:SetChecked(not isPvP and (meta.id == "short" or (self.cleanupCap15 and true or false)))
+	self.cleanupGuardCap:SetEnabled(usesCap)
+	self.cleanupGuardCap:SetAlpha(usesCap and 1 or 0.45)
+	self.cleanupGuardCap.tipText = isPvP and pvpGuardTip
+		or (meta.id == "short"
+			and L["Always on for Short sessions, which only matches sessions under 15 minutes."]
+			or L["Exclude sessions longer than 15 minutes."])
 
-	self.cleanupGuardCraft:SetChecked(not meta.usesCraftFish or (self.cleanupKeepCraft ~= false))
+	self.cleanupGuardCraft:SetChecked(not isPvP and (not meta.usesCraftFish or (self.cleanupKeepCraft ~= false)))
 	self.cleanupGuardCraft:SetEnabled(meta.usesCraftFish)
 	self.cleanupGuardCraft:SetAlpha(meta.usesCraftFish and 1 or 0.45)
-	self.cleanupGuardCraft.tipText = meta.usesCraftFish
-		and L["Exclude sessions with crafting or fishing."]
-		or L["Always on for this preset. Sessions with crafting or fishing are never flagged here."]
+	self.cleanupGuardCraft.tipText = isPvP and pvpGuardTip
+		or (meta.usesCraftFish
+			and L["Exclude sessions with crafting or fishing."]
+			or L["Always on for this preset. Sessions with crafting or fishing are never flagged here."])
 
 	self.cleanupNote:SetText(meta.note)
+	if self.cleanupColDate then
+		self.cleanupColDate:SetText(isPvP and L["Rivals"] or L["Date"])
+	end
+	if self.cleanupColDur then
+		self.cleanupColDur:SetText(isPvP and L["HKs"] or L["Duration"])
+	end
+	if self.cleanupColReason then
+		self.cleanupColReason:SetText(isPvP and L["PvP data"] or L["Reason"])
+	end
+	if self.cleanupEmpty then
+		self.cleanupEmpty:SetText(isPvP and L["No PvP data found."] or L["No matching sessions found."])
+	end
+	if self.cleanupDeleteBtn then
+		self.cleanupDeleteBtn:SetText(isPvP and L["Purge PvP data"] or L["Delete selected"])
+	end
 
-	local matches = ns.DB:FindCleanupSessions({
-		preset = meta.id,
-		scope = self.cleanupScope or "all",
-		maxMinutes = (meta.id == "short" or self.cleanupCap15) and 15 or nil,
-		idlePct = 80,
-		protectPreCap = self.cleanupProtectPreCap ~= false,
-		keepCraftFish = self.cleanupKeepCraft ~= false,
-	})
+	local matches
+	if isPvP then
+		matches = ns.DB:FindCleanupPvP(self.cleanupScope or "all")
+	else
+		matches = ns.DB:FindCleanupSessions({
+			preset = meta.id,
+			scope = self.cleanupScope or "all",
+			maxMinutes = (meta.id == "short" or self.cleanupCap15) and 15 or nil,
+			idlePct = 80,
+			protectPreCap = self.cleanupProtectPreCap ~= false,
+			keepCraftFish = self.cleanupKeepCraft ~= false,
+		})
+	end
 	self.cleanupMatches = matches
 	self.cleanupChecked = {}
 	for i = 1, #matches do
@@ -1780,8 +1829,27 @@ function ns.Config:RefreshCleanup()
 		row.matchIndex = i
 		row.check:SetChecked(true)
 		row.charText:SetText(item.charLabel or "")
-		row.dateText:SetText(date("%m/%d %H:%M", item.session.s))
-		row.durText:SetText(FormatShortDuration(item.duration))
+		if isPvP then
+			local rCount = item.rivals or 0
+			local hCount = item.hk or 0
+			if rCount == 1 then
+				row.dateText:SetText(L["1 rival"])
+			elseif rCount > 1 then
+				row.dateText:SetText(string.format(L["%d rivals"], rCount))
+			else
+				row.dateText:SetText("—")
+			end
+			if hCount == 1 then
+				row.durText:SetText(L["1 HK"])
+			elseif hCount > 1 then
+				row.durText:SetText(string.format(L["%d HKs"], hCount))
+			else
+				row.durText:SetText("—")
+			end
+		else
+			row.dateText:SetText(date("%m/%d %H:%M", item.session.s))
+			row.durText:SetText(FormatShortDuration(item.duration))
+		end
 		row.reasonText:SetText(item.reason or "")
 		row.sizeText:SetText(FormatBytes(item.bytes))
 		if i % 2 == 0 then
@@ -1812,6 +1880,7 @@ function ns.Config:OpenCleanup()
 end
 
 function ns.Config:ConfirmCleanupDelete()
+	local meta = CleanupPresetMeta(self.cleanupPreset or "quiet")
 	local matches = self.cleanupMatches or {}
 	local checked = self.cleanupChecked or {}
 	local selected = {}
@@ -1823,6 +1892,46 @@ function ns.Config:ConfirmCleanupDelete()
 		end
 	end
 	if #selected == 0 then
+		return
+	end
+	if meta.isPvP then
+		if not StaticPopupDialogs or not StaticPopup_Show then
+			self:ExecuteCleanupPurgePvP(selected)
+			return
+		end
+		if not StaticPopupDialogs.ZIPPER_CLEANUP_PVP_CONFIRM then
+			StaticPopupDialogs.ZIPPER_CLEANUP_PVP_CONFIRM = {
+				text = "%s",
+				button1 = L["Delete"],
+				button2 = L["Cancel"],
+				timeout = 0,
+				whileDead = true,
+				hideOnEscape = true,
+				preferredIndex = 3,
+				OnAccept = function(_, data)
+					if type(data) == "table" and type(data.items) == "table" then
+						ns.Config:ExecuteCleanupPurgePvP(data.items)
+					end
+				end,
+			}
+		end
+		local msg
+		if #selected == 1 then
+			msg = string.format(
+				L["Purge all PvP data for %s (~%s)?\n\nSessions and paths will be kept. This cannot be undone."],
+				selected[1].charLabel or L["Character"],
+				FormatBytes(totalBytes)
+			)
+		else
+			msg = string.format(
+				L["Purge all PvP data for %d characters (~%s)?\n\nSessions and paths will be kept. This cannot be undone."],
+				#selected,
+				FormatBytes(totalBytes)
+			)
+		end
+		StaticPopup_Show("ZIPPER_CLEANUP_PVP_CONFIRM", msg, nil, {
+			items = selected,
+		})
 		return
 	end
 	if not StaticPopupDialogs or not StaticPopup_Show then
@@ -1854,6 +1963,24 @@ function ns.Config:ConfirmCleanupDelete()
 	StaticPopup_Show("ZIPPER_CLEANUP_CONFIRM", msg, nil, {
 		items = selected,
 	})
+end
+
+function ns.Config:ExecuteCleanupPurgePvP(items)
+	local purged, freed = ns.DB:PurgePvPData(items)
+	if purged == 1 then
+		ns:Print(string.format(L["Purged PvP data for 1 character (~%s)."], FormatBytes(freed)))
+	elseif purged > 1 then
+		ns:Print(string.format(L["Purged PvP data for %d characters (~%s)."], purged, FormatBytes(freed)))
+	end
+	if ns.OnDataChanged then
+		ns.OnDataChanged()
+	end
+	self:RefreshSize()
+	self:RefreshIsolationList()
+	self:RefreshPurgeList()
+	if self.cleanupFrame and self.cleanupFrame:IsShown() then
+		self:RefreshCleanup()
+	end
 end
 
 function ns.Config:ExecuteCleanupDelete(items)

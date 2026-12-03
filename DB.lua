@@ -6446,13 +6446,55 @@ local function MeasureRivals(rivals)
 	return bytes
 end
 
+local function MeasureSessionPvP(session)
+	if type(session) ~= "table" then
+		return 0, 0
+	end
+	local bytes, rows = 0, 0
+	local function addList(list)
+		if type(list) ~= "table" then
+			return
+		end
+		for i = 1, #list do
+			local row = list[i]
+			if type(row) == "table" then
+				rows = rows + 1
+				bytes = bytes + 32
+				if type(row.g) == "string" then
+					bytes = bytes + #row.g
+				end
+				if type(row.n) == "string" then
+					bytes = bytes + #row.n
+				end
+			end
+		end
+	end
+	addList(session.killedBy)
+	addList(session.pvpKills)
+	addList(session.duels)
+	if (session.hk or 0) > 0 then
+		bytes = bytes + 12
+	end
+	if (session.bgW or 0) > 0 then
+		bytes = bytes + 12
+	end
+	if (session.bgL or 0) > 0 then
+		bytes = bytes + 12
+	end
+	return bytes, rows
+end
+
 function ns.DB:MeasureJourney(journey)
 	if type(journey) ~= "table" or type(journey.tracks) ~= "table" then
 		return 0
 	end
-	local bytes = #(journey.sessions or {}) * 48
+	local sessions = journey.sessions or {}
+	local bytes = #sessions * 48
 	bytes = bytes + MeasureWith(journey.with)
 	bytes = bytes + MeasureRivals(journey.rivals)
+	for i = 1, #sessions do
+		bytes = bytes + MeasureSessionPvP(sessions[i])
+	end
 	for _, track in pairs(journey.tracks) do
 		if type(track) == "string" then
 			bytes = bytes + #track
@@ -6461,6 +6503,243 @@ function ns.DB:MeasureJourney(journey)
 		end
 	end
 	return bytes
+end
+
+local function FormatPvPDetail(pvpKills, duels, matches)
+	local parts = {}
+	if pvpKills == 1 then
+		parts[#parts + 1] = L["1 PvP kill"]
+	elseif pvpKills > 1 then
+		parts[#parts + 1] = string.format(L["%d PvP kills"], pvpKills)
+	end
+	if duels == 1 then
+		parts[#parts + 1] = L["1 duel"]
+	elseif duels > 1 then
+		parts[#parts + 1] = string.format(L["%d duels"], duels)
+	end
+	if matches == 1 then
+		parts[#parts + 1] = L["1 match"]
+	elseif matches > 1 then
+		parts[#parts + 1] = string.format(L["%d matches"], matches)
+	end
+	if #parts == 0 then
+		return "—"
+	end
+	return table.concat(parts, ", ")
+end
+
+-- Dry-run scan of PvP data across accessible journeys without unpacking tracks.
+function ns.DB:FindCleanupPvP(scope)
+	self:EnsureStore()
+	scope = scope or "all"
+	local targets = {}
+	local seen = {}
+	local function addJourney(key, journey)
+		if type(journey) ~= "table" or not HasBody(journey) or seen[journey] then
+			return
+		end
+		seen[journey] = true
+		targets[#targets + 1] = { key = key, journey = journey, label = self:JourneyLabel(journey) }
+	end
+	if scope == "current" then
+		local cur = self.record or self.char
+		if cur then
+			addJourney(self.playerKey or self.viewKey or "", cur)
+		end
+	else
+		local journeys = ZipperDB.journeys
+		if type(journeys) == "table" then
+			for key, journey in pairs(journeys) do
+				if HasBody(journey) then
+					addJourney(key, journey)
+				end
+			end
+		end
+		if HasBody(self.record) then
+			addJourney(self.playerKey or "", self.record)
+		end
+	end
+	local pvpKillKind = ns.Kind.PVP_KILL
+	local duelKind = ns.Kind.DUEL
+	local matches = {}
+	for t = 1, #targets do
+		local entry = targets[t]
+		local journey = entry.journey
+		local rivalCount = 0
+		if type(journey.rivals) == "table" then
+			for _, row in pairs(journey.rivals) do
+				if type(row) == "table" then
+					rivalCount = rivalCount + 1
+				end
+			end
+		end
+		local bytes = MeasureRivals(journey.rivals)
+		local pvpKills, duels, hk, bgMatches, metaRows = 0, 0, 0, 0, 0
+		local sessions = journey.sessions
+		if type(sessions) == "table" then
+			for i = 1, #sessions do
+				local session = sessions[i]
+				if Usable(session) then
+					local sBytes, sMeta = MeasureSessionPvP(session)
+					bytes = bytes + sBytes
+					metaRows = metaRows + sMeta
+					hk = hk + (session.hk or 0)
+					bgMatches = bgMatches + (session.bgW or 0) + (session.bgL or 0)
+					self:EachEvent(journey, session, function(_, kind)
+						if kind == pvpKillKind then
+							pvpKills = pvpKills + 1
+							bytes = bytes + EVENT_BYTES
+						elseif kind == duelKind then
+							duels = duels + 1
+							bytes = bytes + EVENT_BYTES
+						end
+					end)
+				end
+			end
+		end
+		if rivalCount > 0 or pvpKills > 0 or duels > 0 or hk > 0 or bgMatches > 0 or metaRows > 0 then
+			matches[#matches + 1] = {
+				key = entry.key,
+				journey = journey,
+				charLabel = entry.label,
+				rivals = rivalCount,
+				pvpKills = pvpKills,
+				duels = duels,
+				hk = hk,
+				matches = bgMatches,
+				reason = FormatPvPDetail(pvpKills, duels, bgMatches),
+				bytes = bytes,
+			}
+		end
+	end
+	table.sort(matches, function(a, b)
+		if a.bytes ~= b.bytes then
+			return a.bytes > b.bytes
+		end
+		return (a.charLabel or "") < (b.charLabel or "")
+	end)
+	return matches
+end
+
+-- Purge rivals, session PvP metadata, and PvP/duel track events while keeping
+-- all sessions, paths, deaths, and non-PvP history intact. Repacks any closed
+-- session immediately so history never stays unpacked in RAM.
+function ns.DB:PurgePvPData(items)
+	if type(items) ~= "table" or #items == 0 then
+		return 0, 0
+	end
+	local pvpKillKind = ns.Kind.PVP_KILL
+	local duelKind = ns.Kind.DUEL
+	local purgedChars = 0
+	local freedBytes = 0
+	local seen = {}
+	for i = 1, #items do
+		local item = items[i]
+		local journey = type(item) == "table" and item.journey or nil
+		if HasBody(journey) and not seen[journey] then
+			seen[journey] = true
+			local beforeBytes = self:MeasureJourney(journey)
+			local changed = false
+			if type(journey.rivals) == "table" then
+				journey.rivals = nil
+				changed = true
+			end
+			local sessions = journey.sessions
+			if type(sessions) == "table" then
+				for s = 1, #sessions do
+					local session = sessions[s]
+					if Usable(session) then
+						if session.killedBy ~= nil then
+							session.killedBy = nil
+							changed = true
+						end
+						if session.pvpKills ~= nil then
+							session.pvpKills = nil
+							changed = true
+						end
+						if session.duels ~= nil then
+							session.duels = nil
+							changed = true
+						end
+						if session.hk ~= nil then
+							session.hk = nil
+							changed = true
+						end
+						if session.bgW ~= nil then
+							session.bgW = nil
+							changed = true
+						end
+						if session.bgL ~= nil then
+							session.bgL = nil
+							changed = true
+						end
+						local hasPvPEvent = false
+						self:EachEvent(journey, session, function(_, kind)
+							if kind == pvpKillKind or kind == duelKind then
+								hasPvPEvent = true
+								return true
+							end
+						end)
+						if hasPvPEvent then
+							local wasPacked = type(journey.tracks) == "table" and type(journey.tracks[session.id]) == "string"
+							local track = self:Track(session, journey)
+							local et, ek, em, ex, ey, ea = {}, {}, {}, {}, {}, {}
+							local count = 0
+							for n = 1, #(track.ek or {}) do
+								local kind = track.ek[n]
+								if kind ~= pvpKillKind and kind ~= duelKind then
+									count = count + 1
+									et[count] = track.et[n]
+									ek[count] = kind
+									em[count] = track.em[n]
+									ex[count] = track.ex[n]
+									ey[count] = track.ey[n]
+									ea[count] = track.ea[n]
+								end
+							end
+							track.et, track.ek, track.em = et, ek, em
+							track.ex, track.ey, track.ea = ex, ey, ea
+							if wasPacked and session ~= self.session then
+								journey.tracks[session.id] = self:PackTrack(track)
+								BumpTrackGen(session)
+							end
+							sessionWorkCache[session] = nil
+							self.eventGen = (self.eventGen or 0) + 1
+							changed = true
+						end
+					end
+				end
+			end
+			if journey == self.record and ns.GPS then
+				ns.GPS.pendingDeathRecaps = nil
+			end
+			if changed then
+				purgedChars = purgedChars + 1
+				local afterBytes = self:MeasureJourney(journey)
+				journey.bytes = afterBytes
+				local delta = beforeBytes - afterBytes
+				if delta < 0 then
+					delta = 0
+				end
+				freedBytes = freedBytes + delta
+				if item.key and ZipperDB and type(ZipperDB.journeys) == "table" then
+					local stub = ZipperDB.journeys[item.key]
+					if type(stub) == "table" and stub ~= journey and not HasBody(stub) then
+						SyncStubFromBody(stub, journey)
+					end
+				end
+			end
+		end
+	end
+	if purgedChars > 0 then
+		self:InvalidateRivalIndex()
+		self.rivalGen = (self.rivalGen or 0) + 1
+		if ns.Replay then
+			ns.Replay.statsKey = nil
+			ns.Replay.chapterKey = nil
+		end
+	end
+	return purgedChars, freedBytes
 end
 
 function ns.DB:JourneyBytes(journey)
