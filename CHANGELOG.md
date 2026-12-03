@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.2.0
+
+### Added
+
+- Runs tab in Replay: lists dungeon and raid runs with boss counts, entry counts, and raid lockout grouping (stitching corpse runs and multi-night raid lockouts), with shift-click range selection for replay, stats, and charts.
+- PvP tracking and rivals: records PvP killing blows, honorable kills, battleground match records, and duels (including Mak'gora), showing head-to-head rival scores on player tooltips, in replay stats, and via `/zipper rivals`.
+- PvP data purge in Session Cleanup: remove tracked rivals, PvP kills, duels, honorable kills, and match records per character while keeping regular sessions and paths.
+- Boss kill tracking for dungeons and raids, shown in replay stats, recaps, and the Kills by Mob Type chart (now labeled Mob types).
+
+### Changed
+
+- Dungeons, raids, and battlegrounds now appear as their own color-coded entries on the Zones chart instead of crediting their time to the outdoor zone outside the entrance.
+- Dungeon elites are counted as normal mobs so dungeon and raid bosses stand out separately on the Kills by Mob Type chart.
+- Level breakdowns in charts and missing-data gap tooltips now sort from highest level to lowest.
+- The "(so far)" label is dropped from the level replay list once a character reaches the level cap.
+
+### Fixed
+
+- Group kills, unit tooltips, walking with the world map open, and browsing long max-level histories stay smooth without memory spikes or hitches.
+
 ## 1.1.0
 
 ### Added
