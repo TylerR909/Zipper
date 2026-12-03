@@ -2849,7 +2849,7 @@ function ns.Replay:LevelGroups()
 		local top = group.lvTo or group.lv
 		local missingFrac = 0
 		local gaps = nil
-		for lv = group.lv, top do
+		for lv = top, group.lv, -1 do
 			covered[lv] = true
 			local entry = gapsByLevel[lv]
 			if entry and entry.missing > 0 then
@@ -4227,7 +4227,7 @@ function ns.Replay:TimelineGaps()
 	if self.mode == "level" and self.levelLo then
 		local lo = self.levelLo
 		local hi = self.levelHi or lo
-		for lv = lo, hi do
+		for lv = hi, lo, -1 do
 			local entry = gapsByLevel[lv]
 			if entry and entry.missing > 0 then
 				if entry.whole then
@@ -4244,7 +4244,9 @@ function ns.Replay:TimelineGaps()
 		for lv in pairs(gapsByLevel) do
 			levels[#levels + 1] = lv
 		end
-		table.sort(levels)
+		table.sort(levels, function(a, b)
+			return a > b
+		end)
 		for i = 1, #levels do
 			local lv = levels[i]
 			local entry = gapsByLevel[lv]

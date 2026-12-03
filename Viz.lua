@@ -1198,7 +1198,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 	end
 	local levels = {}
 	if minLv and maxLv and (maxLv - minLv) <= 100 then
-		for level = minLv, maxLv do
+		for level = maxLv, minLv, -1 do
 			levels[#levels + 1] = withWhere(buckets[level] or EmptyLevel(level))
 		end
 	elseif minLv then
@@ -1215,7 +1215,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			levels[#levels + 1] = withWhere(row)
 		end
 		table.sort(levels, function(a, b)
-			return a.lv < b.lv
+			return a.lv > b.lv
 		end)
 	end
 	local zoneList = {}
