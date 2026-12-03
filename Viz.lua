@@ -227,6 +227,7 @@ local function EmptyLevel(level)
 		normal = 0,
 		elite = 0,
 		rare = 0,
+		boss = 0,
 		xpKills = 0,
 		xpDungeons = 0,
 		xpQuests = 0,
@@ -357,7 +358,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 	local recorded = 0
 	local unplacedKills = 0
 	local olderXP = false
-	local counts = { kills = 0, turnins = 0, accepts = 0, deaths = 0 }
+	local counts = { kills = 0, bosses = 0, turnins = 0, accepts = 0, deaths = 0 }
 	local zones = {}
 	local characters = {}
 	local minLv, maxLv
@@ -494,7 +495,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			recorded = 0,
 			unplacedKills = 0,
 			olderXP = false,
-			counts = { kills = 0, turnins = 0, accepts = 0, deaths = 0 },
+			counts = { kills = 0, bosses = 0, turnins = 0, accepts = 0, deaths = 0 },
 		}
 	end
 
@@ -550,6 +551,7 @@ function ns.Viz:Summarize(replay, sessions, entries)
 			into.normal = into.normal + row.normal
 			into.elite = into.elite + row.elite
 			into.rare = into.rare + row.rare
+			into.boss = into.boss + (row.boss or 0)
 			into.xpKills = into.xpKills + (row.xpKills or 0)
 			into.xpDungeons = into.xpDungeons + (row.xpDungeons or 0)
 			into.xpQuests = into.xpQuests + (row.xpQuests or 0)
@@ -874,7 +876,13 @@ function ns.Viz:Summarize(replay, sessions, entries)
 						local level = levelAtForward(when, session.lv)
 						bump(level, "kills")
 						local _, elite, rare = ns.DB:ReadKill(extra)
-						if elite then
+						if instType == ns.Instance.PARTY or instType == ns.Instance.RAID then
+							if rare then
+								bump(level, "rare")
+							else
+								bump(level, "normal")
+							end
+						elseif elite then
 							bump(level, "elite")
 						elseif rare then
 							bump(level, "rare")
@@ -894,6 +902,9 @@ function ns.Viz:Summarize(replay, sessions, entries)
 						if zone then
 							zone.kills = zone.kills + 1
 						end
+					elseif inside and kind == Kind.BOSS then
+						counts.bosses = counts.bosses + 1
+						bump(levelAtForward(when, session.lv), "boss")
 					elseif inside and kind == Kind.QUEST_TURNIN then
 						local place = instType or WORLD
 						turnins[place] = turnins[place] + 1

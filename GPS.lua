@@ -784,12 +784,23 @@ end
 
 function ns.GPS:OnBossKill(encounterID)
 	self:SyncInstance()
-	if not self.instance then
-		return
-	end
-	if not IsPlainNumber(encounterID) then
+	if not IsPlainNumber(encounterID) or encounterID < 0 then
 		encounterID = 0
 	end
+	local now = GetTime and GetTime() or ns.DB:Now()
+	-- Bosses can fire both ENCOUNTER_END (success=1) and BOSS_KILL; dedupe
+	-- within a short window so a single kill is never recorded twice.
+	if self.lastBossAt then
+		local age = now - self.lastBossAt
+		if encounterID > 0 and self.lastBossID == encounterID and age < 10 then
+			return
+		end
+		if encounterID == 0 and age < 3 then
+			return
+		end
+	end
+	self.lastBossID = encounterID
+	self.lastBossAt = now
 	self:MarkOrUnplaced(Kind.BOSS, encounterID)
 end
 
@@ -1282,6 +1293,7 @@ function ns.GPS:EnsureEvents()
 	add("TRAINER_CLOSED")
 	add("PARTY_KILL")
 	add("BOSS_KILL")
+	add("ENCOUNTER_END")
 	add("PLAYER_CONTROL_LOST")
 	add("PLAYER_CONTROL_GAINED")
 	add("PLAYER_ROLES_ASSIGNED")
@@ -1454,6 +1466,11 @@ function ns.GPS:OnEvent(event, ...)
 	elseif event == "BOSS_KILL" then
 		local encounterID = ...
 		self:OnBossKill(encounterID)
+	elseif event == "ENCOUNTER_END" then
+		local encounterID, _, _, _, success = ...
+		if IsPlainNumber(success) and success == 1 then
+			self:OnBossKill(encounterID)
+		end
 	elseif event == "PLAYER_CONTROL_LOST" or event == "PLAYER_CONTROL_GAINED" then
 		self:SyncTaxi()
 	elseif
@@ -1492,6 +1509,8 @@ function ns.GPS:Start(continued)
 	self.needAnchor = not self.continued
 	self.instanceReady = false
 	self.instanceExtra = nil
+	self.lastBossID = nil
+	self.lastBossAt = nil
 	self.taxiReady = false
 	self.mountReady = false
 	self.afkReady = false

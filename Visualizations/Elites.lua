@@ -5,13 +5,14 @@ local PARTS = {
 	{ key = "normal", text = "Normal", r = 0.55, g = 0.52, b = 0.46 },
 	{ key = "elite", text = "Elite", r = 1.00, g = 0.25, b = 0.20 },
 	{ key = "rare", text = "Rare", r = 1.00, g = 0.82, b = 0.28 },
+	{ key = "boss", text = "Boss", r = 1.00, g = 0.55, b = 0.20 },
 }
 
 ns.Viz:Register({
 	id = "elites",
-	label = L["Elite"],
+	label = L["Mob types"],
 	title = L["Kills by Mob Type"],
-	note = L["Rare elites count as elites."],
+	note = L["Dungeon elites count as normal; bosses are separate."],
 	display = "stacks",
 	displays = { "stacks", "share" },
 	Build = function(summary)
@@ -24,7 +25,7 @@ ns.Viz:Register({
 			footer = L["Older sessions only recorded total kills, without location or level details."]
 		end
 		return {
-			rows = ns.Viz:LevelRows(summary, { "normal", "elite", "rare" }),
+			rows = ns.Viz:LevelRows(summary, { "normal", "elite", "rare", "boss" }),
 			parts = PARTS,
 			footer = footer,
 		}

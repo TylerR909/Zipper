@@ -451,8 +451,6 @@ function ns.Replay:AcquireMarker()
 			elseif (pin.kind == Kind.INSTANCE_ENTER or pin.kind == Kind.INSTANCE_LEAVE) and pin.extra and pin.extra > 0 then
 				local instType = ns.DB:ReadInstance(pin.extra)
 				GameTooltip:AddLine(ns.InstanceName[instType] or L["Instance"], 1, 1, 1)
-			elseif pin.kind == Kind.BOSS then
-				GameTooltip:AddLine(L["Boss"], 1, 1, 1)
 			end
 			if pin.kind ~= Kind.GROUP and pin.when then
 				ns.Replay:AddCompanyLine(GameTooltip, ns.DB.char, pin.when)
@@ -1535,7 +1533,7 @@ function ns.Replay:CollectStats(sessions)
 	local footYards, mountYards, flightYards = 0, 0, 0
 	local yardsKnown = false
 	local speedTime, speedSum, maxSpeed = 0, 0, 0
-	local kills, turnins, levels = 0, 0, 0
+	local kills, bosses, turnins, levels = 0, 0, 0, 0
 	local accepts, deaths, summons, hearths, flights, mounts, portals, trainers = 0, 0, 0, 0, 0, 0, 0, 0
 	local camp, slept = 0, 0
 	local zoneChanges, zoneCount, samples = 0, 0, 0
@@ -1587,6 +1585,7 @@ function ns.Replay:CollectStats(sessions)
 			camp = camp + cached.camp
 			slept = slept + cached.slept
 			accepts = accepts + cached.accepts
+			bosses = bosses + (cached.bosses or 0)
 			deaths = deaths + cached.deaths
 			summons = summons + cached.summons
 			hearths = hearths + cached.hearths
@@ -1612,7 +1611,7 @@ function ns.Replay:CollectStats(sessions)
 			local sFootT, sMountT, sFlightT = 0, 0, 0
 			local sFootY, sMountY, sFlightY, sYardsKnown = 0, 0, 0, false
 			local sSpeedT, sSpeedSum, sMaxSpeed = 0, 0, 0
-			local sAccepts, sDeaths, sSummons, sHearths, sFlights, sMounts, sPortals, sTrainers, sZoneChanges = 0, 0, 0, 0, 0, 0, 0, 0, 0
+			local sAccepts, sBosses, sDeaths, sSummons, sHearths, sFlights, sMounts, sPortals, sTrainers, sZoneChanges = 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 			local sZones = {}
 			local sEntered, sInside = {}, {}
 			local track = ns.DB:ReadTrack(session)
@@ -1718,6 +1717,8 @@ function ns.Replay:CollectStats(sessions)
 					instStart, instType = nil, nil
 				elseif kind == Kind.QUEST_ACCEPT then
 					sAccepts = sAccepts + 1
+				elseif kind == Kind.BOSS then
+					sBosses = sBosses + 1
 				elseif kind == Kind.DEATH then
 					sDeaths = sDeaths + 1
 				elseif kind == Kind.SUMMON and (not extra or extra == 0) then
@@ -1772,6 +1773,7 @@ function ns.Replay:CollectStats(sessions)
 					camp = sCamp,
 					slept = sSlept,
 					accepts = sAccepts,
+					bosses = sBosses,
 					deaths = sDeaths,
 					summons = sSummons,
 					hearths = sHearths,
@@ -1805,6 +1807,7 @@ function ns.Replay:CollectStats(sessions)
 			camp = camp + sCamp
 			slept = slept + sSlept
 			accepts = accepts + sAccepts
+			bosses = bosses + sBosses
 			deaths = deaths + sDeaths
 			summons = summons + sSummons
 			hearths = hearths + sHearths
@@ -1874,6 +1877,7 @@ function ns.Replay:CollectStats(sessions)
 		{ header = L["Progress"] },
 		{ L["Levels"], string.format("+%.2f", levels) },
 		{ L["Kills"], Comma(kills) },
+		{ L["Boss kills"], Comma(bosses) },
 		{ L["Quests picked up"], Comma(accepts) },
 		{ L["Quests turned in"], Comma(turnins) },
 		{ L["Deaths"], Comma(deaths) },
@@ -2020,6 +2024,16 @@ end
 
 function ns.Replay:CompanyFacts(person)
 	local parts = {}
+	local bosses = person.bosses or 0
+	if person.dungeons > 0 then
+		parts[#parts + 1] = person.dungeons == 1 and L["1 dungeon"] or string.format(L["%d dungeons"], person.dungeons)
+	end
+	if person.raids > 0 then
+		parts[#parts + 1] = person.raids == 1 and L["1 raid"] or string.format(L["%d raids"], person.raids)
+	end
+	if bosses > 0 then
+		parts[#parts + 1] = bosses == 1 and L["1 boss"] or string.format(L["%d bosses"], bosses)
+	end
 	if person.quests > 0 then
 		parts[#parts + 1] = person.quests == 1 and L["1 quest"] or string.format(L["%d quests"], person.quests)
 	elseif person.accepts > 0 then
@@ -2031,14 +2045,8 @@ function ns.Replay:CompanyFacts(person)
 	if person.rares > 0 then
 		parts[#parts + 1] = person.rares == 1 and L["1 rare"] or string.format(L["%d rares"], person.rares)
 	end
-	if person.elites == 0 and person.rares == 0 and person.kills > 0 then
+	if bosses == 0 and person.elites == 0 and person.rares == 0 and person.kills > 0 then
 		parts[#parts + 1] = person.kills == 1 and L["1 kill"] or string.format(L["%d kills"], person.kills)
-	end
-	if person.dungeons > 0 then
-		parts[#parts + 1] = person.dungeons == 1 and L["1 dungeon"] or string.format(L["%d dungeons"], person.dungeons)
-	end
-	if person.raids > 0 then
-		parts[#parts + 1] = person.raids == 1 and L["1 raid"] or string.format(L["%d raids"], person.raids)
 	end
 	if person.deaths > 0 then
 		parts[#parts + 1] = person.deaths == 1 and L["1 death"] or string.format(L["%d deaths"], person.deaths)

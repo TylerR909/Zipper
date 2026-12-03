@@ -3703,10 +3703,12 @@ function ns.DB:AddEventOn(session, kind, mapID, x, y, now, extra)
 		local isCounted = kind == ns.Kind.KILL or kind == ns.Kind.QUEST_TURNIN or kind == ns.Kind.QUEST_ACCEPT or kind == ns.Kind.DEATH
 		local with = isCounted and self.record and self.record.with
 		if type(with) == "table" then
-			local elite, rare
+			local elite, rare, inDungeon
 			if kind == ns.Kind.KILL then
 				local _
 				_, elite, rare = self:ReadKill(extra)
+				local inst = ns.GPS and ns.GPS.instance
+				inDungeon = inst == ns.Instance.PARTY or inst == ns.Instance.RAID
 			end
 			for guid, spans in pairs(with) do
 				if type(spans) == "table" and (#spans % 2 == 1) and type(spans[#spans]) == "number" and now >= spans[#spans] then
@@ -3714,7 +3716,11 @@ function ns.DB:AddEventOn(session, kind, mapID, x, y, now, extra)
 					if type(row) == "table" then
 						if kind == ns.Kind.KILL then
 							row.kills = (row.kills or 0) + 1
-							if elite then
+							if inDungeon then
+								if rare then
+									row.rares = (row.rares or 0) + 1
+								end
+							elseif elite then
 								row.elites = (row.elites or 0) + 1
 							elseif rare then
 								row.rares = (row.rares or 0) + 1
@@ -4870,6 +4876,7 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 				elites = 0,
 				rares = 0,
 				kills = 0,
+				bosses = 0,
 				deaths = 0,
 				dungeons = 0,
 				raids = 0,
@@ -4926,8 +4933,14 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 				local cacheDoors = session ~= live and not sessionDoorCache[session]
 				local doors = cacheDoors and {} or nil
 				local _, evs = self:TrackCounts(session, journey)
+				local instType = nil
 				self:EachEvent(journey, session, function(offset, kind, mapID, _, _, extra)
 					local when = session.s + (offset or 0)
+					if kind == ns.Kind.INSTANCE_ENTER then
+						instType = self:ReadInstance(extra)
+					elseif kind == ns.Kind.INSTANCE_LEAVE then
+						instType = nil
+					end
 					if cacheDoors and (kind == ns.Kind.INSTANCE_ENTER or kind == ns.Kind.INSTANCE_LEAVE or kind == ns.Kind.BOSS) then
 						doors[#doors + 1] = when
 						doors[#doors + 1] = kind
@@ -4935,7 +4948,7 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 						doors[#doors + 1] = extra or 0
 					end
 					if when >= startAt and when <= stopAt then
-						if kind == ns.Kind.QUEST_TURNIN or kind == ns.Kind.QUEST_ACCEPT or kind == ns.Kind.KILL or kind == ns.Kind.DEATH then
+						if kind == ns.Kind.QUEST_TURNIN or kind == ns.Kind.QUEST_ACCEPT or kind == ns.Kind.KILL or kind == ns.Kind.BOSS or kind == ns.Kind.DEATH then
 							for r = 1, #activeRows do
 								local row = activeRows[r]
 								if SpanCovers(row.spans, when, liveEnd) then
@@ -4946,11 +4959,17 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 									elseif kind == ns.Kind.KILL then
 										row.kills = row.kills + 1
 										local _, elite, rare = self:ReadKill(extra)
-										if elite then
+										if instType == ns.Instance.PARTY or instType == ns.Instance.RAID then
+											if rare then
+												row.rares = row.rares + 1
+											end
+										elseif elite then
 											row.elites = row.elites + 1
 										elseif rare then
 											row.rares = row.rares + 1
 										end
+									elseif kind == ns.Kind.BOSS then
+										row.bosses = row.bosses + 1
 									elseif kind == ns.Kind.DEATH then
 										row.deaths = row.deaths + 1
 									end
@@ -5006,7 +5025,7 @@ function ns.DB:CompanyReport(journey, sessions, t0, t1, onlyGuid)
 			earnedHere = false
 		end
 		row.earned = nil
-		if earnedHere or row.seconds >= 1 or row.quests > 0 or row.accepts > 0 or row.kills > 0 or row.deaths > 0 or row.dungeons > 0 or row.raids > 0 then
+		if earnedHere or row.seconds >= 1 or row.quests > 0 or row.accepts > 0 or row.kills > 0 or row.bosses > 0 or row.deaths > 0 or row.dungeons > 0 or row.raids > 0 then
 			list[#list + 1] = row
 		end
 	end
