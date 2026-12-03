@@ -433,6 +433,28 @@ function ns.Replay:AcquireMarker()
 				if mobID > 0 then
 					GameTooltip:AddLine(string.format(L["Mob %d"], mobID), 1, 1, 1)
 				end
+			elseif pin.kind == Kind.PVP_KILL then
+				GameTooltip:SetText(L["PvP kill"], 0.95, 0.28, 0.52)
+				local victim = ns.DB:PvPKillAt(pin.session, pin.when)
+				if victim and type(victim.n) == "string" and victim.n ~= "" then
+					local r, g, b = ns.Replay:ClassFileColor(victim.c)
+					GameTooltip:AddLine(string.format(L["Killed %s"], victim.n), r, g, b)
+				end
+			elseif pin.kind == Kind.DUEL then
+				local raw = tonumber(pin.extra) or 0
+				local makgora = raw >= (ns.Duel and ns.Duel.MAKGORA or 4)
+				local res = makgora and (raw - (ns.Duel and ns.Duel.MAKGORA or 4)) or raw
+				local title = L["Duel"]
+				if res == (ns.Duel and ns.Duel.WIN or 1) then
+					title = makgora and L["Mak'gora won"] or L["Duel won"]
+				elseif res == (ns.Duel and ns.Duel.LOSS or 2) then
+					title = makgora and L["Mak'gora lost"] or L["Duel lost"]
+				end
+				GameTooltip:SetText(title, 0.95, 0.68, 0.20)
+				local duel = ns.DB:DuelAt(pin.session, pin.when)
+				if duel and type(duel.n) == "string" and duel.n ~= "" then
+					GameTooltip:AddLine(string.format(L["Against %s"], duel.n), 1, 1, 1)
+				end
 			elseif pin.kind == Kind.GROUP then
 				ns.Replay:GroupTooltip(pin)
 			elseif pin.kind == Kind.PORTAL or pin.kind == Kind.TRAINER or pin.kind == Kind.SUMMON or pin.kind == Kind.CAMP or pin.kind == Kind.SLEEP or pin.kind == Kind.FISH then
@@ -440,7 +462,18 @@ function ns.Replay:AcquireMarker()
 			else
 				GameTooltip:SetText(ns.KindName[pin.kind] or L["Event"], 1, 0.9, 0.4)
 			end
-			if pin.kind == Kind.LEVEL and pin.extra and pin.extra > 0 then
+			if pin.kind == Kind.DEATH then
+				local killer = ns.DB:KillerAt(pin.session, pin.when)
+				if killer and type(killer.n) == "string" and killer.n ~= "" then
+					local r, g, b = ns.Replay:ClassFileColor(killer.c)
+					local spell = killer.sp and ns.Replay:SpellTitle(killer.sp) or nil
+					if spell then
+						GameTooltip:AddLine(string.format(L["Killed by %s (%s)"], killer.n, spell), r, g, b)
+					else
+						GameTooltip:AddLine(string.format(L["Killed by %s"], killer.n), r, g, b)
+					end
+				end
+			elseif pin.kind == Kind.LEVEL and pin.extra and pin.extra > 0 then
 				GameTooltip:AddLine(string.format(L["Reached level %d"], pin.extra), 1, 1, 1)
 			elseif pin.extra and (pin.kind == Kind.QUEST_ACCEPT or pin.kind == Kind.QUEST_TURNIN) and pin.extra > 0 then
 				local title = C_QuestLog.GetTitleForQuestID(pin.extra)
@@ -1534,6 +1567,7 @@ function ns.Replay:CollectStats(sessions)
 	local yardsKnown = false
 	local speedTime, speedSum, maxSpeed = 0, 0, 0
 	local kills, bosses, turnins, levels = 0, 0, 0, 0
+	local pvpKills, hk, bgWins, bgLosses, duels, duelWins, duelLosses = 0, 0, 0, 0, 0, 0, 0
 	local accepts, deaths, summons, hearths, flights, mounts, portals, trainers = 0, 0, 0, 0, 0, 0, 0, 0
 	local camp, slept = 0, 0
 	local zoneChanges, zoneCount, samples = 0, 0, 0
@@ -1560,6 +1594,9 @@ function ns.Replay:CollectStats(sessions)
 			kills = kills + (session.kills or 0)
 			turnins = turnins + (session.quests or 0)
 			levels = levels + ns.DB:LevelsGained(session)
+			hk = hk + (session.hk or 0)
+			bgWins = bgWins + (session.bgW or 0)
+			bgLosses = bgLosses + (session.bgL or 0)
 		end
 		local pts, evs = ns.DB:TrackCounts(session)
 		local canCache = (not isLevelClip) and (session ~= live)
@@ -1587,6 +1624,10 @@ function ns.Replay:CollectStats(sessions)
 			accepts = accepts + cached.accepts
 			bosses = bosses + (cached.bosses or 0)
 			deaths = deaths + cached.deaths
+			pvpKills = pvpKills + (cached.pvpKills or 0)
+			duels = duels + (cached.duels or 0)
+			duelWins = duelWins + (cached.duelWins or 0)
+			duelLosses = duelLosses + (cached.duelLosses or 0)
 			summons = summons + cached.summons
 			hearths = hearths + cached.hearths
 			flights = flights + cached.flights
@@ -1612,6 +1653,7 @@ function ns.Replay:CollectStats(sessions)
 			local sFootY, sMountY, sFlightY, sYardsKnown = 0, 0, 0, false
 			local sSpeedT, sSpeedSum, sMaxSpeed = 0, 0, 0
 			local sAccepts, sBosses, sDeaths, sSummons, sHearths, sFlights, sMounts, sPortals, sTrainers, sZoneChanges = 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+			local sPvPKills, sDuels, sDuelWins, sDuelLosses = 0, 0, 0, 0
 			local sZones = {}
 			local sEntered, sInside = {}, {}
 			local track = ns.DB:ReadTrack(session)
@@ -1735,6 +1777,18 @@ function ns.Replay:CollectStats(sessions)
 					sMounts = sMounts + 1
 				elseif kind == Kind.ZONE then
 					sZoneChanges = sZoneChanges + 1
+				elseif kind == Kind.PVP_KILL then
+					sPvPKills = sPvPKills + 1
+				elseif kind == Kind.DUEL then
+					sDuels = sDuels + 1
+					local raw = tonumber(extra) or 0
+					local makgora = ns.Duel and ns.Duel.MAKGORA or 4
+					local res = raw >= makgora and (raw - makgora) or raw
+					if res == (ns.Duel and ns.Duel.WIN or 1) then
+						sDuelWins = sDuelWins + 1
+					elseif res == (ns.Duel and ns.Duel.LOSS or 2) then
+						sDuelLosses = sDuelLosses + 1
+					end
 				end
 			end
 			if afkStart and endT > afkStart then
@@ -1775,6 +1829,10 @@ function ns.Replay:CollectStats(sessions)
 					accepts = sAccepts,
 					bosses = sBosses,
 					deaths = sDeaths,
+					pvpKills = sPvPKills,
+					duels = sDuels,
+					duelWins = sDuelWins,
+					duelLosses = sDuelLosses,
 					summons = sSummons,
 					hearths = sHearths,
 					flights = sFlights,
@@ -1809,6 +1867,10 @@ function ns.Replay:CollectStats(sessions)
 			accepts = accepts + sAccepts
 			bosses = bosses + sBosses
 			deaths = deaths + sDeaths
+			pvpKills = pvpKills + sPvPKills
+			duels = duels + sDuels
+			duelWins = duelWins + sDuelWins
+			duelLosses = duelLosses + sDuelLosses
 			summons = summons + sSummons
 			hearths = hearths + sHearths
 			flights = flights + sFlights
@@ -1903,9 +1965,31 @@ function ns.Replay:CollectStats(sessions)
 	for i = 1, #levelRows do
 		rows[#rows + 1] = levelRows[i]
 	end
+	if pvpKills > 0 or hk > 0 or (bgWins + bgLosses) > 0 or duels > 0 then
+		rows[#rows + 1] = { header = L["PvP"] }
+		if pvpKills > 0 then
+			rows[#rows + 1] = { L["PvP kills"], Comma(pvpKills) }
+		end
+		if hk > 0 then
+			rows[#rows + 1] = { L["Honorable kills"], Comma(hk) }
+		end
+		if (bgWins + bgLosses) > 0 then
+			rows[#rows + 1] = { L["Match record"], string.format("%d–%d", bgWins, bgLosses) }
+		end
+		if duels > 0 then
+			local duelText = (duelWins > 0 or duelLosses > 0)
+				and string.format("%d–%d", duelWins, duelLosses)
+				or Comma(duels)
+			rows[#rows + 1] = { L["Duels"], duelText }
+		end
+	end
 	local companyRows = self:CompanyRows(sessions)
 	for i = 1, #companyRows do
 		rows[#rows + 1] = companyRows[i]
+	end
+	local rivalRows = self:RivalRows()
+	for i = 1, #rivalRows do
+		rows[#rows + 1] = rivalRows[i]
 	end
 	return rows
 end
@@ -2122,9 +2206,24 @@ function ns.Replay:AddCompanyLine(tooltip, journey, when)
 	tooltip:AddLine(text, r, g, b)
 end
 
-function ns.Replay:UnitGuid(tooltip)
+-- Returns (guid, nonPlayer). nonPlayer=true means we already proved the tooltip
+-- target is an NPC/pet/self so callers can skip any fallback UnitName lookup.
+function ns.Replay:UnitGuid(tooltip, data)
 	local guid
-	if TooltipUtil and TooltipUtil.GetDisplayedUnit then
+	if type(data) == "table" and not (issecretvalue and issecretvalue(data)) then
+		local raw = data.guid
+		if raw ~= nil then
+			-- TooltipDataProcessor already gave us the GUID; if it is secret,
+			-- GetDisplayedUnit / GetUnit will see the same secret value, so skip them.
+			if issecretvalue and issecretvalue(raw) then
+				return nil, false
+			end
+			if type(raw) == "string" then
+				guid = raw
+			end
+		end
+	end
+	if not guid and TooltipUtil and TooltipUtil.GetDisplayedUnit then
 		local _, _, displayed = TooltipUtil.GetDisplayedUnit(tooltip)
 		if type(displayed) == "string" and not (issecretvalue and issecretvalue(displayed)) then
 			guid = displayed
@@ -2141,29 +2240,44 @@ function ns.Replay:UnitGuid(tooltip)
 		end
 	end
 	if not guid or (issecretvalue and issecretvalue(guid)) then
-		return nil
+		return nil, false
 	end
-	if guid:sub(1, 7) ~= "Player-" or guid == ns.DB.playerKey then
-		return nil
+	if string.find(guid, "Player-", 1, true) ~= 1 or guid == ns.DB.playerKey then
+		return nil, true
 	end
-	return guid
+	return guid, false
 end
 
-function ns.Replay:PaintUnitCompany(tooltip)
-	if not ns.Config:Enabled("party") then
-		return
+function ns.Replay:HoverUnitToken(tooltip)
+	if tooltip and tooltip.GetOwner then
+		local owner = tooltip:GetOwner()
+		if owner and owner ~= UIParent then
+			local u = owner.unit
+			if type(u) == "string" and not (issecretvalue and issecretvalue(u)) and u ~= "" then
+				return u
+			end
+			if owner.GetAttribute then
+				local attr = owner:GetAttribute("unit")
+				if type(attr) == "string" and not (issecretvalue and issecretvalue(attr)) and attr ~= "" then
+					return attr
+				end
+			end
+		end
 	end
-	local guid = self:UnitGuid(tooltip)
-	if not guid then
-		return
+	return "mouseover"
+end
+
+function ns.Replay:PaintUnitCompany(tooltip, guid)
+	if not ns.Config:Enabled("party") or not guid then
+		return false
 	end
 	local journey = ns.DB.record or ns.DB.char
 	if not journey or type(journey.with) ~= "table" or not journey.with[guid] then
-		return
+		return false
 	end
 	local person = ns.DB:CompanyByGuid(journey, guid)
 	if not person then
-		return
+		return false
 	end
 	local r, g, b = self:ClassFileColor(person.classFile)
 	tooltip:AddLine(" ")
@@ -2180,14 +2294,72 @@ function ns.Replay:PaintUnitCompany(tooltip)
 	if met then
 		tooltip:AddLine(met, 0.75, 0.75, 0.75)
 	end
-	tooltip:Show()
+	return true
+end
+
+-- High-frequency PvP tooltip path: O(1) hash lookup with zero allocations on
+-- misses. Uses GUID when readable, and falls back to UnitName (exempted for
+-- players in PvP under SecretWhenUnitNameIdentityRestricted) when GUID is secret.
+function ns.Replay:PaintUnitRival(tooltip, guid, nonPlayer)
+	if nonPlayer or not ns.Config:Enabled("pvp") then
+		return false
+	end
+	local journey = ns.DB.record or ns.DB.char
+	if not journey or ns.DB:RivalCount(journey) == 0 then
+		return false
+	end
+	local rival = guid and ns.DB:RivalByGuid(journey, guid) or nil
+	if not rival then
+		local unit = self:HoverUnitToken(tooltip)
+		if unit and UnitExists and UnitIsPlayer and UnitName then
+			local exists = UnitExists(unit)
+			if exists and not (issecretvalue and issecretvalue(exists)) then
+				local isPlayer = UnitIsPlayer(unit)
+				if isPlayer and not (issecretvalue and issecretvalue(isPlayer)) then
+					local isSelf = UnitIsUnit and UnitIsUnit(unit, "player")
+					if not (isSelf and not (issecretvalue and issecretvalue(isSelf))) then
+						local first, second = UnitName(unit)
+						if type(first) == "string" and not (issecretvalue and issecretvalue(first)) and first ~= "" then
+							if type(second) ~= "string" or (issecretvalue and issecretvalue(second)) then
+								second = nil
+							end
+							rival = ns.DB:RivalByName(journey, first, second)
+						end
+					end
+				end
+			end
+		end
+	end
+	if not rival then
+		return false
+	end
+	tooltip:AddLine(" ")
+	tooltip:AddDoubleLine(L["Rival"], rival.scoreText, 0.95, 0.28, 0.35, 0.93, 0.90, 0.78)
+	if rival.detailText then
+		tooltip:AddLine(rival.detailText, 0.78, 0.76, 0.70)
+	end
+	if rival.firstText then
+		tooltip:AddLine(rival.firstText, 0.75, 0.75, 0.75)
+	end
+	return true
+end
+
+function ns.Replay:PaintUnitTooltip(tooltip, data)
+	local guid, nonPlayer = self:UnitGuid(tooltip, data)
+	local painted = self:PaintUnitCompany(tooltip, guid)
+	if self:PaintUnitRival(tooltip, guid, nonPlayer) then
+		painted = true
+	end
+	if painted then
+		tooltip:Show()
+	end
 end
 
 function ns.Replay:EnsureUnitTip()
 	if self.unitTip then
 		return
 	end
-	local function OnUnitTooltip(tooltip)
+	local function OnUnitTooltip(tooltip, data)
 		if ns.Replay.paintingTip or tooltip ~= GameTooltip then
 			return
 		end
@@ -2195,7 +2367,7 @@ function ns.Replay:EnsureUnitTip()
 			return
 		end
 		ns.Replay.paintingTip = true
-		local ok, err = pcall(ns.Replay.PaintUnitCompany, ns.Replay, tooltip)
+		local ok, err = pcall(ns.Replay.PaintUnitTooltip, ns.Replay, tooltip, data)
 		ns.Replay.paintingTip = false
 		if not ok and not ns.Replay.unitTipFailed then
 			ns.Replay.unitTipFailed = true
@@ -2215,6 +2387,30 @@ function ns.Replay:EnsureUnitTip()
 		GameTooltip:HookScript("OnTooltipSetUnit", OnUnitTooltip)
 		self.unitTip = true
 	end
+end
+
+function ns.Replay:RivalRows()
+	local report = ns.DB:RivalReport(ns.DB.char)
+	if #report == 0 then
+		return {}
+	end
+	local rows = { { header = L["Rivals"] } }
+	local shown = math.min(8, #report)
+	for i = 1, shown do
+		local rival = report[i]
+		local r, g, b = self:ClassFileColor(rival.classFile)
+		local score
+		if rival.killsOn > 0 then
+			score = string.format("%d–%d", rival.killsOn, rival.deathsTo)
+		else
+			score = string.format("0–%d", rival.deathsTo)
+		end
+		rows[#rows + 1] = { rival.name, score, r = r, g = g, b = b }
+	end
+	if #report > shown then
+		rows[#rows + 1] = { string.format(L["%d more"], #report - shown), "" }
+	end
+	return rows
 end
 
 function ns.Replay:CompanyRows(sessions)
@@ -2553,7 +2749,7 @@ function ns.Replay:StatsKey(sessions)
 			end
 		end
 		parts[#parts + 1] = string.format(
-			"%s.%s.%s.%s.%s.%s.%s.%s.%s",
+			"%s.%s.%s.%s.%s.%s.%s.%s.%s.%s.%s.%s",
 			session.id or i,
 			seen,
 			session.kills or 0,
@@ -2562,7 +2758,10 @@ function ns.Replay:StatsKey(sessions)
 			session.ex or 0,
 			ptsKey,
 			evs,
-			xpSum
+			xpSum,
+			session.hk or 0,
+			session.bgW or 0,
+			session.bgL or 0
 		)
 	end
 	local t1Key = self.t1 or ""
@@ -2586,7 +2785,7 @@ function ns.Replay:StatsKey(sessions)
 			end
 		end
 	end
-	parts[#parts + 1] = "c" .. spans
+	parts[#parts + 1] = "c" .. spans .. ":r" .. (ns.DB.rivalGen or 0)
 	return table.concat(parts, ":")
 end
 

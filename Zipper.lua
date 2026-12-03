@@ -92,6 +92,7 @@ SlashCmdList.ZIPPER = function(msg)
 		ns:Print(L["/zipper status — show session count and current recap"])
 		ns:Print(L["/zipper ding [level] — recap your last level-up, or a specific level (e.g. /zipper ding 28)"])
 		ns:Print(L["/zipper search <name> — search players you've grouped with"])
+		ns:Print(L["/zipper rivals — list PvP rivals and head-to-head scores"])
 		return
 	end
 	if (head == "config" or head == "options" or head == "settings") and tail == "" then
@@ -125,6 +126,32 @@ SlashCmdList.ZIPPER = function(msg)
 		local current = ns.DB:Current()
 		if current then
 			ns:Print(ns.DB:RecapText({ current }))
+		end
+		return
+	end
+	if head == "rivals" and tail == "" then
+		local journey = ns.DB.record or ns.DB.char
+		local rows = ns.DB:RivalReport(journey)
+		if #rows == 0 then
+			ns:Print(L["No rivals recorded yet."])
+			return
+		end
+		local shown = math.min(10, #rows)
+		for i = 1, shown do
+			local r = rows[i]
+			local colored = ClassColorName(r.name, r.classFile)
+			local score
+			if r.killsOn > 0 then
+				score = string.format(L["You %d – %d Them"], r.killsOn, r.deathsTo)
+			elseif r.deathsTo == 1 then
+				score = L["Killed you once"]
+			else
+				score = string.format(L["Killed you %d times"], r.deathsTo)
+			end
+			ns:Print(colored .. " — " .. score)
+		end
+		if #rows > shown then
+			ns:Print(string.format(L["%d more"], #rows - shown))
 		end
 		return
 	end

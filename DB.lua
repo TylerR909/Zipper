@@ -2994,11 +2994,13 @@ function ns.DB:InspectSession(journey, session)
 	local leveledUp = type(session.lv) == "number" and type(session.el) == "number" and session.el > session.lv
 	local kills = session.kills or 0
 	local quests = session.quests or 0
+	local hasPvP = ((session.hk or 0) > 0) or ((session.bgW or 0) > 0) or ((session.bgL or 0) > 0)
 	local maxLv = SafeMaxLevel()
 	local preCap = type(session.lv) ~= "number" or session.lv < maxLv
 	local worthKeeping = (kills > 0)
 		or (quests > 0)
 		or leveledUp
+		or hasPvP
 		or (type(session.reach) == "number" and session.reach >= (ns.QUIET_YARDS or 250))
 		or hasKeepEvent
 		or (type(session.reach) ~= "number" and samples > 0)
@@ -3034,6 +3036,9 @@ function ns.DB:SessionWorthKeeping(journey, session)
 		return true
 	end
 	if (session.kills or 0) > 0 or (session.quests or 0) > 0 then
+		return true
+	end
+	if ((session.hk or 0) > 0) or ((session.bgW or 0) > 0) or ((session.bgL or 0) > 0) then
 		return true
 	end
 	if type(session.xpBy) == "table" and next(session.xpBy) ~= nil then
@@ -3571,6 +3576,570 @@ function ns.DB:SummonerName(session, when)
 		end
 	end
 	return best
+end
+
+-- PvP session metadata and rivals.
+-- Rivals live on journey.rivals[key] (key = Player-... GUID, or "Name:..." if
+-- a match death recap only had a verified player name until GUID is observed).
+-- Tooltip lookups use an in-memory O(1) index (by GUID + two-level name map)
+-- with pre-formatted lines so swiping across enemies allocates zero memory.
+
+local function PlainRivalString(value)
+	if type(value) ~= "string" then
+		return nil
+	end
+	if issecretvalue and issecretvalue(value) then
+		return nil
+	end
+	if value == "" then
+		return nil
+	end
+	return value
+end
+
+local function SpellTitleSafe(spellID)
+	if type(spellID) ~= "number" or spellID <= 0 then
+		return nil
+	end
+	if C_Spell and C_Spell.GetSpellInfo then
+		local info = C_Spell.GetSpellInfo(spellID)
+		local name = info and PlainRivalString(info.name)
+		if name then
+			return name
+		end
+	end
+	return nil
+end
+
+local function RivalIndexNameKeys(byFirst, entry, displayName, firstPart, secondPart)
+	local function put(a, b)
+		if type(a) ~= "string" or a == "" then
+			return
+		end
+		local bucket = byFirst[a]
+		if not bucket then
+			bucket = {}
+			byFirst[a] = bucket
+		end
+		bucket[b or ""] = entry
+	end
+	if type(displayName) == "string" and displayName ~= "" then
+		put(displayName, "")
+		local s1, s2 = displayName:match("^([^%s%-]+)%s+(.+)$")
+		if s1 and s2 then
+			put(s1, s2)
+			put(s1 .. "-" .. s2, "")
+		else
+			local h1, h2 = displayName:match("^([^%-]+)%-(.+)$")
+			if h1 and h2 then
+				put(h1, h2)
+				put(h1 .. " " .. h2, "")
+			end
+		end
+	end
+	if type(firstPart) == "string" and firstPart ~= "" then
+		if type(secondPart) == "string" and secondPart ~= "" then
+			put(firstPart, secondPart)
+			put(firstPart .. " " .. secondPart, "")
+			put(firstPart .. "-" .. secondPart, "")
+		else
+			put(firstPart, "")
+		end
+	end
+end
+
+local function FormatRivalEntry(entry)
+	local row = entry.row
+	local deathsTo = tonumber(row.d) or 0
+	local killsOn = tonumber(row.k) or 0
+	if killsOn > 0 then
+		entry.scoreText = string.format(L["You %d – %d Them"], killsOn, deathsTo)
+	elseif deathsTo == 1 then
+		entry.scoreText = L["Killed you once"]
+	else
+		entry.scoreText = string.format(L["Killed you %d times"], deathsTo)
+	end
+	local spellName = SpellTitleSafe(row.sp)
+	local deathPlace = MapName(row.dm or row.lm or row.map)
+	local lastPlace = MapName(row.lm or row.map)
+	if row.dt and row.dt >= (row.lt or 0) then
+		if spellName and deathPlace then
+			entry.detailText = string.format(L["Last killed you with %s in %s"], spellName, deathPlace)
+		elseif spellName then
+			entry.detailText = string.format(L["Last killed you with %s"], spellName)
+		elseif deathPlace then
+			entry.detailText = string.format(L["Last killed you in %s"], deathPlace)
+		else
+			entry.detailText = nil
+		end
+	elseif lastPlace then
+		entry.detailText = string.format(L["Last fought in %s"], lastPlace)
+	elseif spellName and deathPlace then
+		entry.detailText = string.format(L["Last killed you with %s in %s"], spellName, deathPlace)
+	elseif spellName then
+		entry.detailText = string.format(L["Last killed you with %s"], spellName)
+	else
+		entry.detailText = nil
+	end
+	local firstPlace = MapName(row.map)
+	if firstPlace and firstPlace ~= deathPlace and firstPlace ~= lastPlace then
+		entry.firstText = string.format(L["First clashed in %s"], firstPlace)
+	else
+		entry.firstText = nil
+	end
+	local color = row.c and RAID_CLASS_COLORS and RAID_CLASS_COLORS[row.c]
+	if type(color) == "table" and type(color.r) == "number" and type(color.g) == "number" and type(color.b) == "number"
+		and not (issecretvalue and (issecretvalue(color.r) or issecretvalue(color.g) or issecretvalue(color.b)))
+	then
+		entry.r, entry.g, entry.b = color.r, color.g, color.b
+	else
+		entry.r, entry.g, entry.b = 0.95, 0.28, 0.35
+	end
+	entry.formatted = true
+end
+
+function ns.DB:InvalidateRivalIndex()
+	self.rivalIndexJourney = nil
+	self.rivalIndexByGuid = nil
+	self.rivalIndexByFirst = nil
+	self.rivalIndexCount = 0
+end
+
+function ns.DB:EnsureRivalIndex(journey)
+	if type(journey) ~= "table" then
+		return nil, nil, 0
+	end
+	if self.rivalIndexJourney == journey and self.rivalIndexByGuid then
+		return self.rivalIndexByGuid, self.rivalIndexByFirst, self.rivalIndexCount or 0
+	end
+	local byGuid = {}
+	local byFirst = {}
+	local count = 0
+	local rivals = journey.rivals
+	if type(rivals) == "table" then
+		for key, row in pairs(rivals) do
+			if type(key) == "string" and type(row) == "table" and (tonumber(row.d) or 0) > 0 then
+				count = count + 1
+				local entry = {
+					key = key,
+					row = row,
+					formatted = false,
+				}
+				if key:sub(1, 7) == "Player-" then
+					byGuid[key] = entry
+				end
+				RivalIndexNameKeys(byFirst, entry, row.n, row.fn, row.sn)
+			end
+		end
+	end
+	self.rivalIndexJourney = journey
+	self.rivalIndexByGuid = byGuid
+	self.rivalIndexByFirst = byFirst
+	self.rivalIndexCount = count
+	return byGuid, byFirst, count
+end
+
+function ns.DB:RivalCount(journey)
+	if type(journey) ~= "table" then
+		return 0
+	end
+	local rivals = journey.rivals
+	if type(rivals) ~= "table" then
+		return 0
+	end
+	if self.rivalIndexJourney == journey and self.rivalIndexByGuid then
+		return self.rivalIndexCount or 0
+	end
+	local _, _, count = self:EnsureRivalIndex(journey)
+	return count
+end
+
+function ns.DB:RivalByGuid(journey, guid)
+	if type(journey) ~= "table" or type(guid) ~= "string" then
+		return nil
+	end
+	local byGuid, _, count = self:EnsureRivalIndex(journey)
+	if count == 0 or not byGuid then
+		return nil
+	end
+	local entry = byGuid[guid]
+	if not entry then
+		return nil
+	end
+	if not entry.formatted then
+		FormatRivalEntry(entry)
+	end
+	return entry
+end
+
+-- Zero-allocation hot-path lookup used when UnitGUID is secret in PvP.
+function ns.DB:RivalByName(journey, first, second)
+	if type(journey) ~= "table" or type(first) ~= "string" then
+		return nil
+	end
+	local _, byFirst, count = self:EnsureRivalIndex(journey)
+	if count == 0 or not byFirst then
+		return nil
+	end
+	local bucket = byFirst[first]
+	if not bucket then
+		return nil
+	end
+	local entry = bucket[second or ""]
+	if not entry then
+		return nil
+	end
+	if not entry.formatted then
+		FormatRivalEntry(entry)
+	end
+	return entry
+end
+
+function ns.DB:UpsertRivalIndex(journey, key, row)
+	if self.rivalIndexJourney ~= journey or not self.rivalIndexByGuid then
+		return
+	end
+	local byGuid = self.rivalIndexByGuid
+	local byFirst = self.rivalIndexByFirst
+	local entry = key:sub(1, 7) == "Player-" and byGuid[key] or nil
+	if not entry and type(row.n) == "string" and row.n ~= "" then
+		local bucket = byFirst[row.n]
+		if bucket then
+			entry = bucket[""]
+		end
+	end
+	if entry then
+		entry.key = key
+		entry.row = row
+		entry.formatted = false
+	else
+		entry = {
+			key = key,
+			row = row,
+			formatted = false,
+		}
+		self.rivalIndexCount = (self.rivalIndexCount or 0) + 1
+	end
+	if key:sub(1, 7) == "Player-" then
+		byGuid[key] = entry
+	end
+	RivalIndexNameKeys(byFirst, entry, row.n, row.fn, row.sn)
+end
+
+local function MergeRivalRow(dst, src)
+	dst.d = (tonumber(dst.d) or 0) + (tonumber(src.d) or 0)
+	dst.k = (tonumber(dst.k) or 0) + (tonumber(src.k) or 0)
+	if type(src.t) == "number" and (type(dst.t) ~= "number" or src.t < dst.t) then
+		dst.t = src.t
+		dst.map = src.map or dst.map
+	end
+	if type(src.lt) == "number" and (type(dst.lt) ~= "number" or src.lt > dst.lt) then
+		dst.lt = src.lt
+		dst.lm = src.lm or dst.lm
+	end
+	if type(src.dt) == "number" and (type(dst.dt) ~= "number" or src.dt > dst.dt) then
+		dst.dt = src.dt
+		dst.dm = src.dm or dst.dm
+		if type(src.sp) == "number" and src.sp > 0 then
+			dst.sp = src.sp
+		end
+	end
+	if (type(dst.n) ~= "string" or dst.n == "") and type(src.n) == "string" and src.n ~= "" then
+		dst.n = src.n
+	end
+	if (type(dst.c) ~= "string" or dst.c == "") and type(src.c) == "string" and src.c ~= "" then
+		dst.c = src.c
+	end
+end
+
+function ns.DB:NoteRivalDeath(key, info, now, mapID, spellID)
+	local journey = self.record
+	if type(journey) ~= "table" or type(key) ~= "string" or key == "" then
+		return false
+	end
+	if issecretvalue and issecretvalue(key) then
+		return false
+	end
+	if type(now) ~= "number" then
+		now = self:Now()
+	end
+	info = type(info) == "table" and info or {}
+	local name = PlainRivalString(info.n)
+	local classFile = PlainRivalString(info.c)
+	local firstPart = PlainRivalString(info.fn)
+	local secondPart = PlainRivalString(info.sn)
+	if type(journey.rivals) ~= "table" then
+		journey.rivals = {}
+	end
+	local rivals = journey.rivals
+	-- If this player was previously recorded under a Name: fallback key, merge it.
+	if key:sub(1, 7) == "Player-" and name then
+		local nameKey = "Name:" .. name
+		local legacy = rivals[nameKey]
+		if type(legacy) == "table" then
+			rivals[nameKey] = nil
+			local existing = rivals[key]
+			if type(existing) == "table" then
+				MergeRivalRow(existing, legacy)
+			else
+				rivals[key] = legacy
+			end
+			self:InvalidateRivalIndex()
+		end
+	end
+	local row = rivals[key]
+	if type(row) ~= "table" then
+		row = { d = 0, k = 0 }
+		rivals[key] = row
+	end
+	row.d = (tonumber(row.d) or 0) + 1
+	if name then
+		row.n = name
+	end
+	if firstPart then
+		row.fn = firstPart
+	end
+	if secondPart then
+		row.sn = secondPart
+	end
+	if classFile then
+		row.c = classFile
+	end
+	if type(row.t) ~= "number" or now < row.t then
+		row.t = now
+		if type(mapID) == "number" and mapID > 0 then
+			row.map = mapID
+		end
+	end
+	if type(row.lt) ~= "number" or now >= row.lt then
+		row.lt = now
+		if type(mapID) == "number" and mapID > 0 then
+			row.lm = mapID
+		end
+	end
+	if type(row.dt) ~= "number" or now >= row.dt then
+		row.dt = now
+		if type(mapID) == "number" and mapID > 0 then
+			row.dm = mapID
+		end
+		if type(spellID) == "number" and spellID > 0 then
+			row.sp = spellID
+		end
+	end
+	-- Attach killer metadata to the current session for map death-pin tooltips.
+	local session = self.session
+	if session then
+		local list = session.killedBy
+		if type(list) ~= "table" then
+			list = {}
+			session.killedBy = list
+		end
+		local last = list[#list]
+		if not (type(last) == "table" and last.g == key and type(last.t) == "number" and math.abs(last.t - now) <= 2) then
+			list[#list + 1] = {
+				t = now,
+				g = key,
+				n = row.n,
+				c = row.c,
+				sp = (type(spellID) == "number" and spellID > 0) and spellID or nil,
+			}
+		end
+	end
+	self.rivalGen = (self.rivalGen or 0) + 1
+	self:UpsertRivalIndex(journey, key, row)
+	return true
+end
+
+function ns.DB:NotePvPKill(guid, info, now, mapID)
+	local journey = self.record
+	if type(journey) ~= "table" or type(guid) ~= "string" or guid == "" then
+		return false
+	end
+	if issecretvalue and issecretvalue(guid) then
+		return false
+	end
+	if type(now) ~= "number" then
+		now = self:Now()
+	end
+	info = type(info) == "table" and info or {}
+	local name = PlainRivalString(info.n)
+	local classFile = PlainRivalString(info.c)
+	local firstPart = PlainRivalString(info.fn)
+	local secondPart = PlainRivalString(info.sn)
+	local session = self.session
+	if session then
+		local list = session.pvpKills
+		if type(list) ~= "table" then
+			list = {}
+			session.pvpKills = list
+		end
+		local last = list[#list]
+		if not (type(last) == "table" and last.g == guid and type(last.t) == "number" and math.abs(last.t - now) <= 2) then
+			list[#list + 1] = {
+				t = now,
+				g = guid,
+				n = name,
+				c = classFile,
+			}
+		end
+	end
+	-- If this player is already a rival (they have killed you), credit your score.
+	local rivals = journey.rivals
+	if type(rivals) == "table" then
+		local row = rivals[guid]
+		if not row and name then
+			local nameKey = "Name:" .. name
+			local legacy = rivals[nameKey]
+			if type(legacy) == "table" then
+				rivals[nameKey] = nil
+				rivals[guid] = legacy
+				row = legacy
+				self:InvalidateRivalIndex()
+			end
+		end
+		if type(row) == "table" and (tonumber(row.d) or 0) > 0 then
+			row.k = (tonumber(row.k) or 0) + 1
+			if name then
+				row.n = name
+			end
+			if firstPart then
+				row.fn = firstPart
+			end
+			if secondPart then
+				row.sn = secondPart
+			end
+			if classFile then
+				row.c = classFile
+			end
+			if type(row.lt) ~= "number" or now >= row.lt then
+				row.lt = now
+				if type(mapID) == "number" and mapID > 0 then
+					row.lm = mapID
+				end
+			end
+			self.rivalGen = (self.rivalGen or 0) + 1
+			self:UpsertRivalIndex(journey, guid, row)
+		end
+	end
+	return true
+end
+
+function ns.DB:NoteHonorableKills(delta)
+	if type(delta) ~= "number" or delta <= 0 then
+		return false
+	end
+	local session = self.session
+	if not session then
+		return false
+	end
+	session.hk = (session.hk or 0) + delta
+	session.seen = self:Now()
+	return true
+end
+
+function ns.DB:NoteMatchOutcome(won)
+	local session = self.session
+	if not session or won == nil then
+		return false
+	end
+	if won then
+		session.bgW = (session.bgW or 0) + 1
+	else
+		session.bgL = (session.bgL or 0) + 1
+	end
+	session.seen = self:Now()
+	return true
+end
+
+function ns.DB:NoteDuel(opponentName, outcome, now)
+	local session = self.session
+	if not session or type(now) ~= "number" then
+		return
+	end
+	opponentName = PlainRivalString(opponentName)
+	if not opponentName then
+		return
+	end
+	local list = session.duels
+	if type(list) ~= "table" then
+		list = {}
+		session.duels = list
+	end
+	local last = list[#list]
+	if type(last) == "table" and last.n == opponentName and type(last.t) == "number" and math.abs(last.t - now) <= 3 then
+		return
+	end
+	list[#list + 1] = { t = now, n = opponentName, o = tonumber(outcome) or 0 }
+end
+
+local function MatchSessionMeta(list, when, window)
+	if type(list) ~= "table" or type(when) ~= "number" then
+		return nil
+	end
+	local best, bestGap
+	for i = 1, #list do
+		local row = list[i]
+		if type(row) == "table" and type(row.t) == "number" then
+			local gap = math.abs(when - row.t)
+			if gap <= window and (not bestGap or gap < bestGap) then
+				best = row
+				bestGap = gap
+			end
+		end
+	end
+	return best
+end
+
+function ns.DB:KillerAt(session, when)
+	return MatchSessionMeta(session and session.killedBy, when, 5)
+end
+
+function ns.DB:PvPKillAt(session, when)
+	return MatchSessionMeta(session and session.pvpKills, when, 5)
+end
+
+function ns.DB:DuelAt(session, when)
+	return MatchSessionMeta(session and session.duels, when, 5)
+end
+
+function ns.DB:RivalReport(journey)
+	local out = {}
+	local rivals = type(journey) == "table" and journey.rivals or nil
+	if type(rivals) ~= "table" then
+		return out
+	end
+	for key, row in pairs(rivals) do
+		if type(key) == "string" and type(row) == "table" then
+			local deathsTo = tonumber(row.d) or 0
+			if deathsTo > 0 then
+				local killsOn = tonumber(row.k) or 0
+				out[#out + 1] = {
+					key = key,
+					name = (type(row.n) == "string" and row.n ~= "") and row.n or L["Someone"],
+					classFile = type(row.c) == "string" and row.c or nil,
+					deathsTo = deathsTo,
+					killsOn = killsOn,
+					total = deathsTo + killsOn,
+					lastAt = tonumber(row.lt) or tonumber(row.t) or 0,
+					lastMap = tonumber(row.lm) or tonumber(row.map) or 0,
+					spellID = tonumber(row.sp) or 0,
+				}
+			end
+		end
+	end
+	table.sort(out, function(a, b)
+		if a.deathsTo ~= b.deathsTo then
+			return a.deathsTo > b.deathsTo
+		end
+		if a.total ~= b.total then
+			return a.total > b.total
+		end
+		if a.lastAt ~= b.lastAt then
+			return a.lastAt > b.lastAt
+		end
+		return a.name < b.name
+	end)
+	return out
 end
 
 function ns.DB:ReadKill(extra)
@@ -5614,12 +6183,32 @@ local function EstimateUnpackedTrack(track)
 	return bytes
 end
 
+local function MeasureRivals(rivals)
+	if type(rivals) ~= "table" then
+		return 0
+	end
+	local bytes = 0
+	for key, row in pairs(rivals) do
+		bytes = bytes + 64 + #tostring(key)
+		if type(row) == "table" then
+			if type(row.n) == "string" then
+				bytes = bytes + #row.n
+			end
+			if type(row.c) == "string" then
+				bytes = bytes + #row.c
+			end
+		end
+	end
+	return bytes
+end
+
 function ns.DB:MeasureJourney(journey)
 	if type(journey) ~= "table" or type(journey.tracks) ~= "table" then
 		return 0
 	end
 	local bytes = #(journey.sessions or {}) * 48
 	bytes = bytes + MeasureWith(journey.with)
+	bytes = bytes + MeasureRivals(journey.rivals)
 	for _, track in pairs(journey.tracks) do
 		if type(track) == "string" then
 			bytes = bytes + #track
@@ -5771,6 +6360,8 @@ function ns.DB:Purge(key)
 	end
 	local removingCurrent = key == self.playerKey
 	if removingCurrent then
+		self:InvalidateRivalIndex()
+		self.rivalGen = (self.rivalGen or 0) + 1
 		local name = (self.record and self.record.name) or roster.name or "Character"
 		local realm = (self.record and self.record.realm) or roster.realm or ""
 		local class = (self.record and self.record.class) or roster.class

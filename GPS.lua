@@ -76,6 +76,19 @@ local function PlainBool(value, fallback)
 	return value and true or false
 end
 
+local function PlainString(value)
+	if type(value) ~= "string" then
+		return nil
+	end
+	if issecretvalue and issecretvalue(value) then
+		return nil
+	end
+	if value == "" then
+		return nil
+	end
+	return value
+end
+
 local function SpellName(spellID)
 	if not IsPlainNumber(spellID) or not C_Spell or not C_Spell.GetSpellInfo then
 		return nil
@@ -772,11 +785,15 @@ function ns.GPS:SyncInstance()
 	if inst == self.instance then
 		return
 	end
-	if self.instance then
-		self:MarkAny(Kind.INSTANCE_LEAVE, self.instanceExtra or self.instance)
+	local prevInst = self.instance
+	if prevInst then
+		self:MarkAny(Kind.INSTANCE_LEAVE, self.instanceExtra or prevInst)
 	end
 	self.instance = inst
 	self.instanceExtra = inst and self:InstanceExtra(inst) or nil
+	if prevInst == ns.Instance.PVP or prevInst == ns.Instance.ARENA then
+		self:ResolvePendingDeathRecaps(false)
+	end
 	if inst then
 		self:MarkAny(Kind.INSTANCE_ENTER, self.instanceExtra)
 	end
@@ -1010,6 +1027,408 @@ function ns.GPS:TargetIsRare()
 	return class == "rare" or class == "rareelite"
 end
 
+local function PlayerInfoForGuid(guid, fallbackName)
+	local info = {}
+	if type(guid) == "string" and guid:sub(1, 7) == "Player-" and GetPlayerInfoByGUID then
+		local _, englishClass, _, _, _, name, second = GetPlayerInfoByGUID(guid)
+		englishClass = PlainString(englishClass)
+		name = PlainString(name)
+		second = PlainString(second)
+		if englishClass then
+			info.c = englishClass
+		end
+		if name then
+			info.fn = name
+			if second then
+				info.sn = second
+				if RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() then
+					info.n = name .. " " .. second
+				else
+					local home = GetRealmName and PlainString(GetRealmName())
+					if home and second == home then
+						info.n = name
+					else
+						info.n = name .. "-" .. second
+					end
+				end
+			else
+				info.n = name
+			end
+		end
+	end
+	if not info.n then
+		local fb = PlainString(fallbackName)
+		if fb then
+			info.n = fb
+		end
+	end
+	-- Supplement class from live target/mouseover if GUID matches and wasn't cached yet.
+	if not info.c and type(guid) == "string" and UnitGUID and UnitClass then
+		local tGuid = PlainString(UnitGUID("target"))
+		if tGuid == guid then
+			local _, cls = UnitClass("target")
+			info.c = PlainString(cls)
+		end
+	end
+	return info
+end
+
+local function ParseRecapID()
+	if not C_DeathRecap or not C_DeathRecap.GetRecapLink then
+		return nil
+	end
+	local link = PlainString(C_DeathRecap.GetRecapLink())
+	if not link then
+		return nil
+	end
+	local id = link:match("death:(%d+)")
+	return id and tonumber(id) or nil
+end
+
+local function ReadRecapKillingBlow(recapID)
+	if not C_DeathRecap or not C_DeathRecap.GetRecapEvents then
+		return nil, false
+	end
+	if C_DeathRecap.HasRecapEvents then
+		local has = PlainBool(C_DeathRecap.HasRecapEvents(recapID))
+		if has == false then
+			return nil, false
+		end
+	end
+	local ok, events = pcall(C_DeathRecap.GetRecapEvents, recapID)
+	if not ok or type(events) ~= "table" then
+		return nil, false
+	end
+	if (issecretvalue and issecretvalue(events)) or (canaccesstable and not canaccesstable(events)) then
+		return nil, true
+	end
+	local blow = events[1]
+	if type(blow) ~= "table" then
+		return nil, false
+	end
+	if (issecretvalue and issecretvalue(blow)) or (canaccesstable and not canaccesstable(blow)) then
+		return nil, true
+	end
+	local hideCaster = PlainBool(blow.hideCaster, false)
+	if hideCaster then
+		return nil, false
+	end
+	local rawGuid = blow.sourceGUID
+	local guidSecret = rawGuid ~= nil and issecretvalue and issecretvalue(rawGuid) or false
+	local sourceGUID = PlainString(rawGuid)
+	local sourceName = PlainString(blow.sourceName)
+	local spellID = IsPlainNumber(blow.spellId) and blow.spellId or 0
+	return {
+		guid = sourceGUID,
+		guidSecret = guidSecret,
+		name = sourceName,
+		spellID = spellID,
+	}, guidSecret
+end
+
+function ns.GPS:CurrentMapID()
+	if C_Map and C_Map.GetBestMapForUnit then
+		local mapID = C_Map.GetBestMapForUnit("player")
+		if IsPlainNumber(mapID) and mapID > 0 then
+			return mapID
+		end
+	end
+	return self.lastMap or 0
+end
+
+function ns.GPS:IsInPvPMatch()
+	if C_PvP and C_PvP.IsMatchActive and PlainBool(C_PvP.IsMatchActive(), false) then
+		return true
+	end
+	local inst = self.instance or self:ReadInstance()
+	return inst == ns.Instance.PVP or inst == ns.Instance.ARENA
+end
+
+function ns.GPS:QueuePendingDeathRecap(recapID, name, spellID, now, mapID)
+	self.pendingDeathRecaps = self.pendingDeathRecaps or {}
+	local list = self.pendingDeathRecaps
+	if #list >= 20 then
+		table.remove(list, 1)
+	end
+	list[#list + 1] = {
+		id = recapID,
+		name = name,
+		spellID = spellID or 0,
+		t = now,
+		map = mapID or 0,
+	}
+end
+
+function ns.GPS:CheckPvPDeath(now, retried)
+	if not ns.Config:Enabled("pvp") then
+		return
+	end
+	local blow, wasSecret = ReadRecapKillingBlow(nil)
+	if not blow and not wasSecret then
+		if not retried and C_Timer and C_Timer.After then
+			C_Timer.After(0.25, function()
+				if self.active then
+					self:CheckPvPDeath(now, true)
+				end
+			end)
+		end
+		return
+	end
+	local me = UnitGUID and PlainString(UnitGUID("player")) or nil
+	local mapID = self:CurrentMapID()
+	if blow and blow.guid then
+		if blow.guid:sub(1, 7) == "Player-" and blow.guid ~= me then
+			local info = PlayerInfoForGuid(blow.guid, blow.name)
+			if ns.DB:NoteRivalDeath(blow.guid, info, now, mapID, blow.spellID) then
+				Notify()
+			end
+		end
+		return
+	end
+	-- Inside an active PvP match, DeathRecap fields can be secret until match end.
+	-- Stash the recapID / sourceName and resolve once PVP_MATCH_COMPLETE fires.
+	if (wasSecret or (blow and blow.guidSecret) or (blow and blow.name)) and self:IsInPvPMatch() then
+		self:QueuePendingDeathRecap(ParseRecapID(), blow and blow.name or nil, blow and blow.spellID or 0, now, mapID)
+	end
+end
+
+function ns.GPS:ResolvePendingDeathRecaps(fromMatchComplete)
+	local list = self.pendingDeathRecaps
+	if type(list) ~= "table" or #list == 0 then
+		return
+	end
+	self.pendingDeathRecaps = nil
+	if not ns.Config:Enabled("pvp") then
+		return
+	end
+	local me = UnitGUID and PlainString(UnitGUID("player")) or nil
+	local scoreByName
+	if fromMatchComplete and C_PvP and C_PvP.GetScoreInfo and GetNumBattlefieldScores then
+		local n = GetNumBattlefieldScores()
+		local myFaction = GetBattlefieldArenaFaction and GetBattlefieldArenaFaction() or nil
+		if IsPlainNumber(n) and n > 0 and IsPlainNumber(myFaction) then
+			scoreByName = {}
+			for i = 1, n do
+				local score = C_PvP.GetScoreInfo(i)
+				if type(score) == "table" and not (issecretvalue and issecretvalue(score)) then
+					local fac = IsPlainNumber(score.faction) and score.faction or nil
+					local sName = PlainString(score.name)
+					local sGuid = PlainString(score.guid)
+					local sClass = PlainString(score.classToken)
+					if fac and fac ~= myFaction and sName then
+						scoreByName[sName] = { guid = sGuid, name = sName, classFile = sClass }
+						local short = sName:match("^([^%-]+)")
+						if short and short ~= sName and not scoreByName[short] then
+							scoreByName[short] = { guid = sGuid, name = sName, classFile = sClass }
+						end
+					end
+				end
+			end
+		end
+	end
+	local changed = false
+	for i = 1, #list do
+		local item = list[i]
+		local blow = item.id and ReadRecapKillingBlow(item.id) or nil
+		local guid = blow and blow.guid or nil
+		local name = (blow and blow.name) or item.name
+		local spellID = (blow and blow.spellID and blow.spellID > 0) and blow.spellID or item.spellID
+		if guid and guid:sub(1, 7) == "Player-" and guid ~= me then
+			local info = PlayerInfoForGuid(guid, name)
+			if ns.DB:NoteRivalDeath(guid, info, item.t, item.map, spellID) then
+				changed = true
+			end
+		elseif name and scoreByName then
+			local matched = scoreByName[name]
+			if not matched then
+				local short = name:match("^([^%-]+)")
+				matched = short and scoreByName[short] or nil
+			end
+			if matched then
+				local key = (matched.guid and matched.guid:sub(1, 7) == "Player-") and matched.guid or ("Name:" .. matched.name)
+				local info = (key:sub(1, 7) == "Player-") and PlayerInfoForGuid(key, matched.name) or { n = matched.name }
+				if matched.classFile and not info.c then
+					info.c = matched.classFile
+				end
+				if ns.DB:NoteRivalDeath(key, info, item.t, item.map, spellID) then
+					changed = true
+				end
+			end
+		end
+	end
+	if changed then
+		Notify()
+	end
+end
+
+function ns.GPS:InitHK()
+	self.hkBaseline = nil
+	if not GetPVPSessionStats then
+		return
+	end
+	local hk = GetPVPSessionStats()
+	if IsPlainNumber(hk) and hk >= 0 then
+		self.hkBaseline = hk
+	end
+end
+
+function ns.GPS:SyncHK()
+	if not ns.Config:Enabled("pvp") or not GetPVPSessionStats then
+		return
+	end
+	local hk = GetPVPSessionStats()
+	if not IsPlainNumber(hk) or hk < 0 then
+		return
+	end
+	if self.hkBaseline == nil then
+		self.hkBaseline = hk
+		return
+	end
+	if hk > self.hkBaseline then
+		local delta = hk - self.hkBaseline
+		self.hkBaseline = hk
+		if ns.DB:NoteHonorableKills(delta) then
+			Notify()
+		end
+	elseif hk < self.hkBaseline then
+		-- Daily session counter rolled over.
+		self.hkBaseline = hk
+	end
+end
+
+function ns.GPS:OnMatchComplete(winner)
+	self:ResolvePendingDeathRecaps(true)
+	if not ns.Config:Enabled("pvp") then
+		return
+	end
+	local now = ns.DB:Now()
+	if type(self.lastMatchAt) == "number" and (now - self.lastMatchAt) < 15 then
+		return
+	end
+	local winTeam = IsPlainNumber(winner) and winner or nil
+	if winTeam == nil and C_PvP and C_PvP.GetActiveMatchWinner then
+		local raw = C_PvP.GetActiveMatchWinner()
+		if IsPlainNumber(raw) then
+			winTeam = raw
+		end
+	end
+	local myFaction = GetBattlefieldArenaFaction and GetBattlefieldArenaFaction() or nil
+	if not IsPlainNumber(winTeam) or not IsPlainNumber(myFaction) then
+		return
+	end
+	local enemyFaction = (myFaction + 1) % 2
+	if winTeam ~= myFaction and winTeam ~= enemyFaction then
+		return
+	end
+	self.lastMatchAt = now
+	if ns.DB:NoteMatchOutcome(winTeam == myFaction) then
+		Notify()
+	end
+end
+
+local function CompileDuelPattern(fmt)
+	if type(fmt) ~= "string" or fmt == "" then
+		return nil, nil
+	end
+	local order = {}
+	local escaped = fmt:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+	local pattern = escaped:gsub("%%%%(%d+)%%%$s", function(idx)
+		order[#order + 1] = tonumber(idx)
+		return "(.+)"
+	end)
+	if #order == 0 then
+		local n = 0
+		pattern = escaped:gsub("%%%%s", function()
+			n = n + 1
+			order[n] = n
+			return "(.+)"
+		end)
+	end
+	if #order < 2 then
+		return nil, nil
+	end
+	return "^" .. pattern .. "$", order
+end
+
+function ns.GPS:EnsureDuelPatterns()
+	if self.duelPatternsReady then
+		return
+	end
+	self.duelPatternsReady = true
+	self.duelPatterns = {}
+	local candidates = { DUEL_WINNER_KNOCKOUT, DUEL_WINNER_RETREAT }
+	for i = 1, #candidates do
+		local pat, order = CompileDuelPattern(candidates[i])
+		if pat and order then
+			self.duelPatterns[#self.duelPatterns + 1] = { pat = pat, order = order }
+		end
+	end
+end
+
+function ns.GPS:IsLocalPlayerName(candidate)
+	if type(candidate) ~= "string" or candidate == "" then
+		return false
+	end
+	local display = ns.UnitDisplayName and ns.UnitDisplayName("player") or nil
+	if display and (candidate == display or candidate == display:gsub(" ", "-")) then
+		return true
+	end
+	if UnitName then
+		local first, second = UnitName("player")
+		first = PlainString(first)
+		second = PlainString(second)
+		if first and candidate == first then
+			return true
+		end
+		if first and second and (candidate == (first .. " " .. second) or candidate == (first .. "-" .. second)) then
+			return true
+		end
+	end
+	return false
+end
+
+function ns.GPS:OnSystemMessage(text)
+	if not ns.Config:Enabled("pvp") then
+		return
+	end
+	text = PlainString(text)
+	if not text then
+		return
+	end
+	self:EnsureDuelPatterns()
+	local patterns = self.duelPatterns
+	if not patterns or #patterns == 0 then
+		return
+	end
+	for i = 1, #patterns do
+		local entry = patterns[i]
+		local a, b = text:match(entry.pat)
+		if a and b then
+			local winner = (entry.order[1] == 1) and a or b
+			local loser = (entry.order[1] == 1) and b or a
+			local outcome, opponent
+			if self:IsLocalPlayerName(winner) then
+				outcome = ns.Duel.WIN
+				opponent = loser
+			elseif self:IsLocalPlayerName(loser) then
+				outcome = ns.Duel.LOSS
+				opponent = winner
+			end
+			if outcome then
+				if self.duelMakgora then
+					outcome = outcome + ns.Duel.MAKGORA
+				end
+				self.duelMakgora = false
+				local now = ns.DB:Now()
+				self:MarkOrUnplaced(Kind.DUEL, outcome, now)
+				ns.DB:NoteDuel(opponent, outcome, now)
+				Notify()
+			end
+			return
+		end
+	end
+end
+
 function ns.GPS:OnKill(attackerGUID, targetGUID)
 	-- Forever forbids registering COMBAT_LOG_EVENT_UNFILTERED. PARTY_KILL is the
 	-- kill-credit event, and it also fires for other people in the party.
@@ -1020,19 +1439,30 @@ function ns.GPS:OnKill(attackerGUID, targetGUID)
 	if not attackerGUID then
 		return
 	end
+	local me = UnitGUID and PlainString(UnitGUID("player")) or nil
 	if issecretvalue and issecretvalue(attackerGUID) then
 		self:SyncInstance()
 		if not self.instance then
 			return
 		end
 	else
-		local me = UnitGUID("player")
-		if not me or (issecretvalue and issecretvalue(me)) or attackerGUID ~= me then
+		if not me or attackerGUID ~= me then
 			return
 		end
 	end
 	if targetGUID and issecretvalue and issecretvalue(targetGUID) then
 		targetGUID = nil
+	end
+	if type(targetGUID) == "string" and targetGUID:sub(1, 7) == "Player-" and targetGUID ~= me then
+		if ns.Config:Enabled("pvp") then
+			local now = ns.DB:Now()
+			local mapID = self:CurrentMapID()
+			local info = PlayerInfoForGuid(targetGUID)
+			self:MarkOrUnplaced(Kind.PVP_KILL, 0, now)
+			ns.DB:NotePvPKill(targetGUID, info, now, mapID)
+			Notify()
+		end
+		return
 	end
 	local mobID = ns.DB:CreatureID(targetGUID)
 	local extra = ns.DB:PackKill(mobID, self:TargetIsElite(), self:TargetIsRare())
@@ -1294,6 +1724,12 @@ function ns.GPS:EnsureEvents()
 	add("PARTY_KILL")
 	add("BOSS_KILL")
 	add("ENCOUNTER_END")
+	add("PLAYER_PVP_KILLS_CHANGED")
+	add("PVP_MATCH_COMPLETE")
+	add("DUEL_REQUESTED")
+	add("DUEL_TO_THE_DEATH_REQUESTED")
+	add("DUEL_FINISHED")
+	add("CHAT_MSG_SYSTEM")
 	add("PLAYER_CONTROL_LOST")
 	add("PLAYER_CONTROL_GAINED")
 	add("PLAYER_ROLES_ASSIGNED")
@@ -1370,7 +1806,9 @@ function ns.GPS:OnEvent(event, ...)
 			self:SyncGhost()
 		end
 	elseif event == "PLAYER_DEAD" then
-		self:MarkOrUnplaced(Kind.DEATH, 0)
+		local now = ns.DB:Now()
+		self:MarkOrUnplaced(Kind.DEATH, 0, now)
+		self:CheckPvPDeath(now)
 	elseif event == "PLAYER_LEVEL_UP" then
 		local level = ...
 		if type(level) == "number" and not (issecretvalue and issecretvalue(level)) then
@@ -1471,6 +1909,26 @@ function ns.GPS:OnEvent(event, ...)
 		if IsPlainNumber(success) and success == 1 then
 			self:OnBossKill(encounterID)
 		end
+	elseif event == "PLAYER_PVP_KILLS_CHANGED" then
+		self:SyncHK()
+	elseif event == "PVP_MATCH_COMPLETE" then
+		local winner = ...
+		self:OnMatchComplete(winner)
+	elseif event == "DUEL_REQUESTED" then
+		self.duelMakgora = false
+	elseif event == "DUEL_TO_THE_DEATH_REQUESTED" then
+		self.duelMakgora = true
+	elseif event == "DUEL_FINISHED" then
+		if self.duelMakgora and C_Timer and C_Timer.After then
+			C_Timer.After(1, function()
+				self.duelMakgora = false
+			end)
+		else
+			self.duelMakgora = false
+		end
+	elseif event == "CHAT_MSG_SYSTEM" then
+		local text = ...
+		self:OnSystemMessage(text)
 	elseif event == "PLAYER_CONTROL_LOST" or event == "PLAYER_CONTROL_GAINED" then
 		self:SyncTaxi()
 	elseif
@@ -1537,6 +1995,9 @@ function ns.GPS:Start(continued)
 	self:SyncTaxi()
 	self:SyncRole()
 	self:InitXP()
+	self:InitHK()
+	self.pendingDeathRecaps = nil
+	self.duelMakgora = false
 	self:NotifyActivities("OnStart")
 
 	if not self.ticker then

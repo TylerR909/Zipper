@@ -35,6 +35,16 @@ ns.Kind = {
 	IDLE = 25,
 	CRAFT = 26,
 	ROLE = 27,
+	PVP_KILL = 28,
+	DUEL = 29,
+}
+
+-- Duel outcomes packed into Kind.DUEL event extra.
+ns.Duel = {
+	UNKNOWN = 0,
+	WIN = 1,
+	LOSS = 2,
+	MAKGORA = 4,
 }
 
 -- Combat role. Stored as a number on session.role and Kind.ROLE event extra.
@@ -386,6 +396,34 @@ DefineEvent(Kind.ROLE, {
 	name = L["Role"],
 	color = { 0.65, 0.78, 0.92 },
 	pip = false,
+})
+
+DefineEvent(Kind.PVP_KILL, {
+	name = L["PvP kill"],
+	color = { 0.95, 0.28, 0.52 },
+	config = { key = "pvp", page = "moments", label = L["PvP and rivals"], order = 11 },
+	keepsSession = true,
+	qualifiesCompany = true,
+	pip = {
+		shape = "ring",
+		size = 8,
+		color = { 0.95, 0.28, 0.52 },
+		milestone = true,
+		legend = { order = 17, size = 9 },
+	},
+})
+
+DefineEvent(Kind.DUEL, {
+	name = L["Duel"],
+	color = { 0.95, 0.68, 0.20 },
+	configKey = "pvp",
+	keepsSession = true,
+	pip = {
+		shape = "circle",
+		size = 7,
+		color = { 0.95, 0.68, 0.20 },
+		legend = { order = 18, size = 9 },
+	},
 })
 
 -- Ordered lists derived once from ns.EventSpec for Config, Replay, and Viz.
